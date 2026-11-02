@@ -81,6 +81,13 @@ Sections commonly used: Features, Bug fixes, Other changes.
   leading segment's last block (seen with `--chimJunctionOverhangMin 1`). Such
   a candidate is now rejected. STAR crashes on the same read (DIVERGENCE.md
   §1.9).
+- `SJ.out.tab` is written even with no junction, as STAR writes it empty.
+  Before, a run without junctions left no file, which fails pipelines that
+  expect it.
+- SAM output now reports a failed final write. The last buffer was flushed
+  when the writer was dropped, which discards errors, so a full disk could cut
+  `Aligned.out.sam` with exit code 0. The `Log.out`, genome `Log.out` and
+  `Log.progress.out` writers flush the same way now.
 
 ### Other changes
 
