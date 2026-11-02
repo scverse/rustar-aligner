@@ -173,9 +173,7 @@ A rustar-aligner extension with no STAR equivalent, off by default (`No`). With 
 
 ### 1.9 A chimeric candidate with no junction to place is rejected
 
-**Needs maintainer sign-off.**
-
-**What STAR does.** When the trailing segment's first block ends before the leading segment's last block starts, `jRmax` is clamped to 0 and the new block length `roStart1+L-roStart0-jRbest-1` (`ReadAlign_chimericDetectionOld.cpp:154-155`, `:253-256`; the same formula in `ChimericAlign_chimericStitching.cpp`) is negative in a `uint`, so it wraps. STAR 2.7.11b then stops with a bus error (exit 138) on a read pair with `--chimMultimapNmax 20 --chimJunctionOverhangMin 1`, where rustar-aligner on `main` stalled in `place()` on the same wrapped length. A block that ends exactly where the other starts gets length 0, which STAR keeps.
+**What STAR does.** When the trailing segment's first block ends before the leading segment's last block starts, `jRmax` is clamped to 0 and the new block length `roStart1+L-roStart0-jRbest-1` (`ReadAlign_chimericDetectionOld.cpp:154-155`, `:253-256`; the same formula in `ChimericAlign_chimericStitching.cpp:129-132`) is negative in a `uint`, so it wraps. STAR 2.7.11b then stops with a bus error (exit 138) on a read pair with `--chimMultimapNmax 20 --chimJunctionOverhangMin 1`, where earlier versions of rustar-aligner stalled in `place()` on the same wrapped length. A block that ends exactly where the other starts gets length 0, which STAR keeps.
 
 **What rustar-aligner does.** It rejects only the negative case, reports no chimera for it, and carries on with exit 0. The length-0 case is kept, as in STAR, and the overhang filters decide it.
 
@@ -353,12 +351,36 @@ rustar-aligner uses an in-tree splitmix64 (`src/rng.rs`) rather than the `rand` 
 
 **Source.** `FastqReader::open_with_command` in `src/io/fastq.rs`; `join_read_files_command` in `src/params/mod.rs`. STAR: `Parameters_readFilesInit.cpp:142-149`, `Parameters_openReadsFiles.cpp:40-93`.
 
+### 4.8 Blank lines in read files
+
+**What STAR does.** Reads all files of a mate as one stream, with a `FILE n` line between files (`Parameters_openReadsFiles.cpp:69-70`), and stops at the first line that starts with a space or a newline (`ReadAlignChunk_processChunks.cpp:192-194`), with exit 0. So `@q1 ... \n\n@q2 ...` maps `q1` and ignores `q2`, and a blank line at the end of the first file of a comma-separated list ends the run there: the later files are not read. A line that starts with any other character, including a `\r\n` line, is taken as a read name, and anything but `@`, `>` or `FILE` stops the run with "wrong read ID line format" and exit 104 (`:195-207`).
+
+**What rustar-aligner does.** Blank lines at the end of a file are skipped, including lines of spaces and `\r\n` lines, and the next file of the list is read. Data after a blank line stops the run with an error naming the file.
+
+**Why.** In each case STAR either loses reads with exit code 0 or stops on a blank line it would accept without the `\r`.
+
+**Impact.** Three cases differ, and input without blank lines is not affected. A blank line with reads after it in the same file fails the run, where STAR maps the reads before it and exits 0. A blank line at the end of a file that is not the last of a list is skipped and the later files are mapped, where STAR stops at it. A file that ends in a `\r\n` blank line is mapped in full, where STAR exits 104.
+
+**Source.** `expect_only_blank_lines` in `src/io/fastq.rs`, locked by `blank_lines_end_a_file_but_not_before_more_reads`.
+
+### 4.9 Mates whose names do not match are refused
+
+**What STAR does.** Does not compare the names of the two mates of a FASTQ or FASTA pair: mates that are out of step are aligned as pairs, with exit 0. It compares names only for paired SAM input (`ReadAlignChunk_processChunks.cpp:53-59`).
+
+**What rustar-aligner does.** Removes one mate suffix from each name (`/1`, `_1`, `.R1`, or `.1` when another `.` comes before it, as in `SRR1.5.1`) and stops the run with an error if the two names differ. `SRR1.1` / `SRR1.2` are refused, since there the number is the read's.
+
+**Why.** STAR aligns out-of-step mate files as wrong pairs, with exit 0 and nothing in the logs to show it.
+
+**Impact.** A pair whose mates are named differently apart from these suffixes (for example `r1a` / `r1b`) fails the run where STAR aligns it. QNAME is mate 1's full name, as in STAR.
+
+**Source.** `strip_mate_suffix` and `PairedFastqReader::next_paired` in `src/io/fastq.rs`.
+
 ## 5. Known residual single-read differences
 
 These are **not** deliberate divergences. They are the differences `test/parity_suite.sh` finds, kept here so that each one is fixed or explained before v0.2.0 (README, *Comparison with STAR 2.7.11b*). Read names are from that suite's datasets.
 
 - **`--alignEndsType EndToEnd`: transcripts stopped by a chromosome edge, and the score floor.** When an end-to-end extension reaches a chromosome edge, STAR's `extendAlign` returns a score of -999999999 and a mismatch count over the limit (`extendAlign.cpp:24-31`), and the transcript stays in the window. The window score is then floored at 0 whenever `--scoreGenomicLengthLog2scale` is not 0, as by default (`stitchWindowAligns.cpp:221-225`), so the transcript is kept with score 0 and later fails the mismatch filter. rustar-aligner drops such a transcript while stitching and floors the score only for the merged read of `--peOverlapNbasesMin`. Alignments are the same on the yeast 10k runs; what changes is which unmapped category a read lands in: with `--alignEndsType EndToEnd` on yeast 10k PE, 1 read is "too short" in `Log.final.out` where STAR has "other", most likely for this reason (not traced). A first attempt at keeping these transcripts for every read moved many reads between the two categories, so the port needs care.
-- **Tags and signal for single-mate alignments of a pair.** When any alignment of a pair has only one mate mapped, rustar-aligner writes none of the read's records with WASP `vW`/`vA`/`vG`, `--outSAMsplicingStatus` `sp` or STARsolo gene tags (`GX`, `GN`, ...), and `--outWigType bedGraph` counts only its alignments with both mates (`align_reads_paired_end` and `align_reads_solo_pe` in `src/lib.rs`, marked `shortcut:`). STAR is expected to tag and count them like any other alignment; this has not yet been compared with STAR's output. Paired alignments and reads with no single-mate alignment are not affected.
+- **Tags and signal for single-mate alignments of a pair.** When any alignment of a pair has only one mate mapped, rustar-aligner writes none of the read's records with WASP `vW`/`vA`/`vG`, `--outSAMsplicingStatus` `sp` or STARsolo gene tags (`GX`, `GN`, ...), and `--outWigType bedGraph` counts only its alignments with both mates (the `shortcut:` in `build_aligned_pair_records`, and `signal_contrib` in `align_reads_paired_end`, which takes both-mapped pairs only, in `src/lib.rs`). STAR is expected to tag and count them like any other alignment; this has not yet been compared with STAR's output. Paired alignments and reads with no single-mate alignment are not affected.
 - **STARsolo multi-gene UMIs (`--soloMultiMappers`).** Found by reading STAR's source; the parity suite's mouse chr19 runs do not show it. For each UMI of a cell's gene-ambiguous reads, STAR keeps only the genes that every read of that UMI maps to, and a UMI whose genes have nothing in common is not counted. With `--soloUMIfiltering`, STAR also skips a gene-ambiguous UMI whose sequence is already among the cell's unique-gene UMIs (`SoloFeature_collapseUMIall.cpp:289-340`). rustar-aligner takes the union of the genes of the UMI's reads and skips no UMI (`build_multi_matrices` in `src/solo/count.rs`). When the reads of one UMI map to different gene sets, the molecule is spread over more genes than STAR spreads it over, and with `--soloUMIfiltering` a UMI STAR skips is counted. This changes `UniqueAndMult-*.mtx` only.
 
 ---
