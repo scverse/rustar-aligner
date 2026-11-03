@@ -50,6 +50,33 @@ impl UnmappedFastqWriter {
     }
 }
 
+/// The name of an `Unmapped.out.mate*` record, without its `@` or `>`: the read
+/// name, the 0-based mate, the filter flag, then `status`
+/// (`ReadAlign_outputAlignments.cpp:259-266`). `status` is `""` for single-end
+/// reads, and for pairs a space and whether each mate of the primary alignment
+/// mapped (` 10`). STAR sets those only when it writes the read as mapped
+/// (`:209-210`), so an unmapped pair, or one over `--outFilterMultimapNmax`, is
+/// ` 00`. STAR writes `readNameExtra` after `: `, which is always empty here: it
+/// drops the rest of the name line when it loads FASTQ reads, and copies mate 1's
+/// name to both mates (`ReadAlignChunk_processChunks.cpp:132-140`).
+pub fn unmapped_name(name: &str, mate: u8, filter_flag: u8, status: &str) -> String {
+    format!("{name} {mate}:{}: {status}", filter_flag as char)
+}
+
+/// `Y` when the first word of a FASTQ description has `:Y:` from its second byte
+/// (`ReadAlignChunk_processChunks.cpp:121-127`).
+fn filter_flag(description: &[u8]) -> u8 {
+    let field = description
+        .split(u8::is_ascii_whitespace)
+        .next()
+        .unwrap_or(&[]);
+    if field.get(1..4) == Some(b":Y:") {
+        b'Y'
+    } else {
+        b'N'
+    }
+}
+
 /// A read from a FASTQ file with encoded bases
 #[derive(Debug, Clone)]
 pub struct EncodedRead {
@@ -63,6 +90,8 @@ pub struct EncodedRead {
     /// Index of the `--readFilesIn` file this read came from (STAR
     /// `readFilesIndex`); selects the read group.
     pub file_index: u32,
+    /// `Y` when the second field of a FASTQ name line reads `n:Y:...`, else `N`.
+    pub filter_flag: u8,
 }
 
 /// A paired-end read from two FASTQ files
@@ -304,6 +333,7 @@ impl FastqReader {
                     sequence,
                     quality,
                     file_index: self.file_index,
+                    filter_flag: filter_flag(record.description()),
                 }))
             }
             Some(Err(e)) => Err(Error::io(e, &self.path)),
@@ -382,6 +412,7 @@ impl FastqReader {
             sequence,
             quality: Vec::new(),
             file_index: self.file_index,
+            filter_flag: b'N',
         })
     }
 
@@ -909,6 +940,26 @@ mod tests {
         let mut f = NamedTempFile::new().unwrap();
         f.write_all(contents.as_bytes()).unwrap();
         FastqReader::open(f.path(), None).unwrap()
+    }
+
+    /// Expected flags are STAR's on the same name lines.
+    #[test]
+    fn filter_flag_needs_y_as_the_second_colon_field_of_a_one_byte_first_field() {
+        for (description, flag) in [
+            (&b"1:Y:0:ACGT"[..], b'Y'),
+            (b"2:Y:18:GG", b'Y'),
+            (b"1:Y:0 2:N:0", b'Y'),
+            (b"1:N:0:ACGT", b'N'),
+            (b"Y", b'N'),
+            (b":Y:", b'N'),
+            (b"1:Y", b'N'),
+            (b"ab:Y:", b'N'),
+            (b"1:y:0", b'N'),
+            (b"x\ty:Y:z", b'N'),
+            (b"", b'N'),
+        ] {
+            assert_eq!(filter_flag(description), flag, "{description:?}");
+        }
     }
 
     #[test]
