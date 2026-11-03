@@ -63,8 +63,9 @@ pub fn unmapped_name(name: &str, mate: u8, filter_flag: u8, status: &str) -> Str
     format!("{name} {mate}:{}: {status}", filter_flag as char)
 }
 
-/// `Y` when the first word of a FASTQ description has `:Y:` from its second byte
-/// (`ReadAlignChunk_processChunks.cpp:121-127`).
+/// `Y` when the first word of a FASTQ description has `:Y:` from its second byte,
+/// STAR's Illumina filter flag (`ReadAlignChunk_processChunks.cpp:121-127`). It goes
+/// into the `Unmapped.out.mate*` names and sets SAM flag 0x200.
 fn filter_flag(description: &[u8]) -> u8 {
     let field = description
         .split(u8::is_ascii_whitespace)

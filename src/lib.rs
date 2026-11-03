@@ -795,6 +795,45 @@ fn apply_rg_per_file(
     }
 }
 
+/// Flag every record of a read whose FASTQ name has the Illumina filter flag
+/// `n:Y:` as not passing quality control (0x200), mapped or not, as STAR does
+/// (`ReadAlign_outputTranscriptSAM.cpp:27,91`, `ReadAlign_alignBAM.cpp:146,198`).
+/// STAR applies `--outSAMflagAND/OR` after setting the bit, on mapped records
+/// only, so they are applied again here.
+fn apply_qc_fail(
+    records: &mut [noodles::sam::alignment::record_buf::RecordBuf],
+    filter_flag: u8,
+    params: &Parameters,
+    and_or: bool,
+) {
+    if filter_flag != b'Y' {
+        return;
+    }
+    for rec in records {
+        rec.flags_mut()
+            .insert(noodles::sam::alignment::record::Flags::QC_FAIL);
+        if and_or && !rec.flags().is_unmapped() {
+            crate::io::sam::apply_sam_flag_or_and(rec, params);
+        }
+    }
+}
+
+/// [`apply_qc_fail`] over a batch: `apply` is given the filter flag of each
+/// read's result; `filter_flag(i)` is the flag of the batch's `i`-th read (mate 1
+/// for pairs).
+fn apply_qc_fail_batch<T>(
+    params: &Parameters,
+    out: &mut BatchOut<T>,
+    filter_flag: impl Fn(usize) -> u8,
+    apply: impl Fn(&mut T, u8, &Parameters),
+) {
+    for (i, res) in out.iter_mut().enumerate() {
+        if let Ok(o) = res {
+            apply(o, filter_flag(i), params);
+        }
+    }
+}
+
 /// [`apply_rg_per_file`] over a batch: `apply` is given the read groups and the
 /// file of each read's result; `file_index(i)` is the file of the batch's `i`-th read.
 fn apply_rg_per_file_batch<T>(
@@ -1349,6 +1388,18 @@ impl AlignmentBatchResults {
     fn apply_rg(&mut self, rg_ids: &[String], file_index: u32) {
         apply_rg_per_file(&mut self.sam_records.records, rg_ids, file_index);
         apply_rg_per_file(&mut self.transcriptome_records.records, rg_ids, file_index);
+    }
+
+    /// 0x200 on the genomic and transcriptome records; `--outSAMflagAND/OR` is
+    /// applied again to the genomic ones only.
+    fn apply_qc_fail(&mut self, filter_flag: u8, params: &Parameters) {
+        apply_qc_fail(&mut self.sam_records.records, filter_flag, params, true);
+        apply_qc_fail(
+            &mut self.transcriptome_records.records,
+            filter_flag,
+            params,
+            false,
+        );
     }
 }
 
@@ -2789,6 +2840,12 @@ fn align_reads_single_end<W: AlignmentWriter + ?Sized>(
                     })
                 })
                 .collect();
+            apply_qc_fail_batch(
+                params,
+                &mut out,
+                |i| batch[i].filter_flag,
+                AlignmentBatchResults::apply_qc_fail,
+            );
             apply_rg_per_file_batch(
                 params,
                 &mut out,
@@ -3117,6 +3174,14 @@ fn align_reads_solo<W: AlignmentWriter + ?Sized>(
                             Ok(SoloReadProduct::new(buffer, outcome))
                         })
                         .collect();
+                    apply_qc_fail_batch(
+                        params,
+                        &mut out,
+                        |i| batch[i].cdna.filter_flag,
+                        |o: &mut SoloReadProduct, f, p| {
+                            apply_qc_fail(&mut o.sam_records.records, f, p, true);
+                        },
+                    );
                     apply_rg_per_file_batch(
                         params,
                         &mut out,
@@ -3400,6 +3465,14 @@ fn align_reads_solo_pe<W: AlignmentWriter + ?Sized>(
                             Ok(SoloReadProduct::new(buffer, outcome))
                         })
                         .collect();
+                    apply_qc_fail_batch(
+                        params,
+                        &mut out,
+                        |i| batch[i].mate1.filter_flag,
+                        |o: &mut SoloReadProduct, f, p| {
+                            apply_qc_fail(&mut o.sam_records.records, f, p, true);
+                        },
+                    );
                     apply_rg_per_file_batch(
                         params,
                         &mut out,
@@ -3894,6 +3967,12 @@ fn align_reads_paired_end<W: AlignmentWriter + ?Sized>(
                     })
                 })
                 .collect();
+            apply_qc_fail_batch(
+                params,
+                &mut out,
+                |i| batch[i].mate1.filter_flag,
+                AlignmentBatchResults::apply_qc_fail,
+            );
             apply_rg_per_file_batch(
                 params,
                 &mut out,
