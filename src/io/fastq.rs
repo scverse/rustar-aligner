@@ -22,9 +22,9 @@ impl UnmappedFastqWriter {
         })
     }
 
-    /// Write one FASTQ record. `seq` is in genome encoding (0=A,1=C,2=G,3=T,4=N).
-    /// `qual` is raw FASTQ quality bytes.
-    pub fn write_record(&mut self, name: &str, seq: &[u8], qual: &[u8]) -> Result<(), Error> {
+    /// Write one FASTQ record. `letters` are the read's bases as text
+    /// ([`EncodedRead::letters`]), `qual` raw FASTQ quality bytes.
+    pub fn write_record(&mut self, name: &str, letters: &[u8], qual: &[u8]) -> Result<(), Error> {
         // A FASTA input read (no quality) stays FASTA, as STAR writes it.
         let marker: &[u8] = if qual.is_empty() { b">" } else { b"@" };
         self.writer.write_all(marker).map_err(Error::from)?;
@@ -32,11 +32,7 @@ impl UnmappedFastqWriter {
             .write_all(name.as_bytes())
             .map_err(Error::from)?;
         self.writer.write_all(b"\n").map_err(Error::from)?;
-        for &b in seq {
-            self.writer
-                .write_all(&[decode_base(b)])
-                .map_err(Error::from)?;
-        }
+        self.writer.write_all(letters).map_err(Error::from)?;
         if qual.is_empty() {
             return self.writer.write_all(b"\n").map_err(Error::from);
         }
@@ -93,6 +89,20 @@ pub struct EncodedRead {
     pub file_index: u32,
     /// `Y` when the second field of a FASTQ name line reads `n:Y:...`, else `N`.
     pub filter_flag: u8,
+    /// The bases as written in the FASTQ, kept only when they are not all
+    /// `ACGTN` (lowercase, other IUPAC codes): STAR writes them as they are.
+    pub raw_letters: Option<Vec<u8>>,
+}
+
+impl EncodedRead {
+    /// The bases as text, as STAR writes them in SEQ and `Unmapped.out.mate*`
+    /// (its `Read0`).
+    pub fn letters(&self) -> Vec<u8> {
+        match &self.raw_letters {
+            Some(raw) => raw.clone(),
+            None => self.sequence.iter().map(|&b| decode_base(b)).collect(),
+        }
+    }
 }
 
 /// A paired-end read from two FASTQ files
@@ -318,6 +328,11 @@ impl FastqReader {
                 let name = self.read_name(record.name())?;
                 self.check_not_empty(record.sequence(), &name)?;
                 let sequence = record.sequence().iter().map(|&b| encode_base(b)).collect();
+                let raw_letters = record
+                    .sequence()
+                    .iter()
+                    .any(|b| !b"ACGTN".contains(b))
+                    .then(|| record.sequence().to_vec());
 
                 let quality = if self.qual_shift == 0 {
                     record.quality_scores().to_vec()
@@ -335,6 +350,7 @@ impl FastqReader {
                     quality,
                     file_index: self.file_index,
                     filter_flag: filter_flag(record.description()),
+                    raw_letters,
                 }))
             }
             Some(Err(e)) => Err(Error::io(e, &self.path)),
@@ -395,7 +411,7 @@ impl FastqReader {
         let raw_name = header.split(u8::is_ascii_whitespace).next().unwrap_or(&[]);
         let name = self.read_name(raw_name)?;
 
-        let mut sequence = Vec::new();
+        let mut letters = Vec::new();
         while let Some(first) = self.peek_first_byte()? {
             if matches!(first, b'>' | b'@' | b'\n' | b'\r' | b' ') {
                 break;
@@ -405,15 +421,21 @@ impl FastqReader {
                 .get_mut()
                 .read_until(b'\n', &mut line)
                 .map_err(|e| Error::io(e, &self.path))?;
-            sequence.extend(line.trim_ascii_end().iter().map(|&b| encode_base(b)));
+            letters.extend_from_slice(line.trim_ascii_end());
         }
-        self.check_not_empty(&sequence, &name)?;
+        self.check_not_empty(&letters, &name)?;
+        let sequence = letters.iter().map(|&b| encode_base(b)).collect();
+        let raw_letters = letters
+            .iter()
+            .any(|b| !b"ACGTN".contains(b))
+            .then_some(letters);
         Ok(EncodedRead {
             name,
             sequence,
             quality: Vec::new(),
             file_index: self.file_index,
             filter_flag: b'N',
+            raw_letters,
         })
     }
 
@@ -646,6 +668,38 @@ pub fn decode_base(encoded: u8) -> u8 {
     }
 }
 
+/// Reverse complement of read text as STAR's `revComplementNucleotides`
+/// (`SequenceFuns.cpp:16-54`): case and IUPAC codes kept, other bytes unchanged.
+pub fn revcomp_letters(letters: &[u8]) -> Vec<u8> {
+    letters
+        .iter()
+        .rev()
+        .map(|&b| {
+            let c = match b.to_ascii_uppercase() {
+                b'A' => b'T',
+                b'C' => b'G',
+                b'G' => b'C',
+                b'T' => b'A',
+                b'R' => b'Y',
+                b'Y' => b'R',
+                b'K' => b'M',
+                b'M' => b'K',
+                b'B' => b'V',
+                b'D' => b'H',
+                b'V' => b'B',
+                b'H' => b'D',
+                b'N' | b'S' | b'W' => b.to_ascii_uppercase(),
+                _ => return b,
+            };
+            if b.is_ascii_lowercase() {
+                c.to_ascii_lowercase()
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
 /// Complement an encoded base (A=0↔T=3, C=1↔G=2, N=4→N=4).
 pub fn complement_base(encoded: u8) -> u8 {
     match encoded {
@@ -706,6 +760,15 @@ mod tests {
         assert_eq!(encode_base(b'R'), 4);
         assert_eq!(encode_base(b'Y'), 4);
         assert_eq!(encode_base(b'S'), 4);
+    }
+
+    /// STAR's `revComplementNucleotides` table (`SequenceFuns.cpp:16-54`).
+    #[test]
+    fn revcomp_letters_as_star() {
+        assert_eq!(
+            revcomp_letters(b"ACGTNRYKMSWBDVHacgtnrykmswbdvh.X"),
+            b"X.dbhvwskmrynacgtDBHVWSKMRYNACGT".to_vec()
+        );
     }
 
     #[test]
@@ -975,6 +1038,16 @@ mod tests {
         assert_eq!(r.next_encoded().unwrap().unwrap().quality, b"II");
         assert_eq!(r.next_encoded().unwrap().unwrap().sequence, vec![1, 1]);
         assert!(r.next_encoded().unwrap().is_none());
+    }
+
+    /// A FASTA read keeps its letters across lines, as STAR's `Read0` does.
+    #[test]
+    fn fasta_read_keeps_its_letters() {
+        let mut r = reader_over(">f1\nacgR\nTTn\n>f2\nAC\nGT\n");
+        let f1 = r.next_encoded().unwrap().unwrap();
+        assert_eq!(f1.letters(), b"acgRTTn");
+        assert_eq!(f1.sequence, vec![0, 1, 2, 4, 3, 3, 4]);
+        assert_eq!(r.next_encoded().unwrap().unwrap().raw_letters, None);
     }
 
     /// STAR exits 104 on a read with no bases, FASTA or FASTQ.
