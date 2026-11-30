@@ -259,8 +259,8 @@ fn align_bam(
 ) -> Result<Vec<RecordBuf>, Error> {
     let n_ex = t.exons.len();
     let (mut n_mates, mut i_ex_mate) = (1usize, n_ex - 1);
-    for i in 0..n_ex - 1 {
-        if t.canon_sj[i] == SJ_MATE_GAP {
+    for (i, &sj) in t.canon_sj.iter().enumerate().take(n_ex - 1) {
+        if sj == SJ_MATE_GAP {
             n_mates = 2;
             i_ex_mate = i;
             break;
