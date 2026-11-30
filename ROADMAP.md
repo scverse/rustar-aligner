@@ -2,6 +2,19 @@
 
 Tracks implementation progress across sessions. Each phase lists its deliverables, files touched, and completion status. Detailed notes for later phases are in `docs-old/` (the published Astro Starlight docs site lives in `docs/`).
 
+## Release plan
+
+| Version | Theme | Done when |
+|---|---|---|
+| v0.1.0 | First release | Released 2026-05-04. |
+| v0.2.0 | STAR parity build | Default output matches STAR 2.7.11b on the validation sets in `CONTRIBUTING.md`. Every known difference is listed in `DIVERGENCE.md`. Non-STAR additions sit behind their own flag or cargo feature and are off by default. Every open PR has been dealt with. |
+| v0.3.0 | Wider testing and fixes | Parity checked through nf-core pipelines (Nextflow) on a range of datasets, species and library types. Whatever that turns up is fixed. A few more extras, still behind flags or features. |
+| v0.4.0 | Performance | A dedicated pass over the whole pipeline for speed and memory, beyond the performance work already in v0.2.0, with output unchanged: every performance change is checked against the same differential as a parity change. |
+| v0.5.0 | Parity release | The release we publish as a STAR 2.7.11b parity aligner. |
+| after v0.5.0 | Normal development | rustar-aligner extends and diverges from STAR through regular development cycles with scverse and contributors. |
+
+Until v0.5.0 the rule is: port STAR as written, and anything that isn't STAR is opt-in.
+
 ## Phase Dependency Graph
 
 ```
@@ -24,7 +37,7 @@ Phase 1 (CLI) ✅
                                                                         └→ Phase 16.14 (Nstart fix, 99.5% pos) ✅
                                                                              └→ Phase 16.26-16.29 (SA range fix, rev-strand fix, extendAlign fix, STITCH-SJ fix) ✅
                                                                                   └→ Phase 17.A (scoreSeedBest pre-extension on WA entries) ✅
-                                                                                       └→ Phase 17.B (per-mate seeding) [planned]
+                                                                                       └→ Phase 17.B (per-mate seeding) superseded by combined-read seeding (Phase E2), as STAR does
                                                               └→ Phase 17.1 (Log.final.out) ✅
                                                                    └→ Phase 17.2+ (features + polish)
                                                               └→ Phase 14 (STARsolo) ✅ Gene/GeneFull/SJ/Velocyto, CB/UMI, EmptyDrops_CR
@@ -160,7 +173,7 @@ Paired-end (Phase 8) builds on threaded infrastructure. GTF/junctions (Phase 7) 
 - `src/chimeric/score.rs` — Junction type classification, repeat length
 - `src/chimeric/output.rs` — 14-column Chimeric.out.junction format
 - Detects inter-chr fusions, strand breaks, large-distance breaks
-- PE chimeric detection not yet implemented (Phase 17.3)
+- PE chimeric detection: done in Phase 17.3
 
 ---
 
@@ -258,7 +271,7 @@ All 127 SE position disagreements (100 diff-chr + 27 same-chr) verified as **gen
 
 ## Debugging Tools
 
-**STAR debug tracing** (added 2026-03-19): Instrumented STAR binary at `/home/jamfer/Dropbox/Bioinformatics/tools/repos/STAR/source/STAR` with read-name-filtered trace points.
+**STAR debug tracing** (added 2026-03-19): an instrumented STAR build with read-name-filtered trace points. The patch is not in this repository (it was built on one contributor's machine), so `test/debug_star.sh` needs `STAR_BIN` pointing at such a build.
 
 Usage:
 ```bash
@@ -289,7 +302,7 @@ See [docs-old/phase17_features.md](docs-old/phase17_features.md) for sub-phase t
 - 17.5: Clippy cleanup (0 warnings target)
 - 17.8: `--quantMode GeneCounts` → ReadsPerGene.out.tab
 - 17.A: `scoreSeedBest` pre-extension on WA entries
-- 17.B: per-mate seeding architecture
+- 17.B: per-mate seeding architecture (later superseded by STAR's combined-read seeding, Phase E2)
 - 17.C: STAR-faithful SCORE-GATE + mappedFilter
 - 17.D: combined-span penalty fix + dedup ordering
 - Phase E fix/E2/E3/E4/E5/E6: combined-read PE seeding (STAR-faithful)
@@ -300,7 +313,6 @@ See [docs-old/phase17_features.md](docs-old/phase17_features.md) for sub-phase t
 - Phase G1: `split_combined_wt` junction_idx fix (rDNA cross-copy filter)
 - Phase G2: MAX_RECURSION 10k→100k + `sa_pos_to_forward` overflow fix
 
-**Planned sub-phases:**
 - 17.2: Coordinate-sorted BAM output (`--outSAMtype BAM SortedByCoordinate`)
 - 17.3: Paired-end chimeric detection
 - 17.4: `--outReadsUnmapped Fastx`
@@ -312,7 +324,7 @@ See [docs-old/phase17_features.md](docs-old/phase17_features.md) for sub-phase t
 
 **Prerequisite met**: position agreement >99% (SE 99.815% tie-adj, PE 99.883%). Phase unblocked 2026-06-10.
 
-**Status**: A working, STARsolo-faithful single-cell pipeline — Gene count matrix **byte-identical to STARsolo's**, with GeneFull/SJ/Velocyto features, CB_UMI_Simple/Complex/SmartSeq chemistries, EmptyDrops_CR + CellRanger2.2 cell calling, multi-mapper resolution, and `Summary.csv`. Validated in a native three-way benchmark against STARsolo and CellRanger (see below). Remaining: per-record `CB`/`UB`/`GX`/`GN` SAM tags + `CB_samTagOut` (14.7).
+**Status**: A STARsolo-faithful single-cell pipeline, Gene count matrix **byte-identical to STARsolo's**, with GeneFull/SJ/Velocyto features, CB_UMI_Simple/Complex/SmartSeq chemistries, EmptyDrops_CR + CellRanger2.2 cell calling, multi-mapper resolution, `Summary.csv`, and the per-read STARsolo SAM tags. Validated in a native three-way benchmark against STARsolo and CellRanger (see below).
 
 Single-cell quantification layered around the existing aligner: the cDNA read aligns through the normal SE path; a paired **barcode read** (R1 = cell barcode + UMI) is parsed, corrected against a whitelist, assigned to a gene, UMI-deduplicated, and emitted as a sparse per-cell count matrix. Target: faithful port of STARsolo (all features). See [docs-old/phase14_starsolo.md](docs-old/phase14_starsolo.md) for the full design and sub-phase tracking.
 
@@ -325,7 +337,7 @@ Single-cell quantification layered around the existing aligner: the cDNA read al
 | 14.CR | CellRanger 4/5-matching flags (`1MM_CR`, `MultiGeneUMI_CR`, `1MM_multi_Nbase_pseudocounts`, `CellRanger4` clip) | ✅ Complete |
 | 14.5 | `Summary.csv` (STARsolo-faithful; CellRanger funnel split out) | ✅ Complete |
 | 14.6 | Cell filtering (`--soloCellFilter`: CellRanger2.2, TopCells, EmptyDrops_CR MC rescue) | ✅ Complete |
-| 14.7 | `CB`/`UB`/`GX`/`GN` SAM tags + `CB_samTagOut` | ⬜ Planned |
+| 14.7 | `CB`/`UB`/`GX`/`GN` SAM tags + `CB_samTagOut` | ✅ Complete |
 | 14.8 | More features: GeneFull, SJ, Velocyto (spliced/unspliced/ambiguous) | ✅ Complete |
 | 14.9 | Multi-gene resolution (`--soloMultiMappers`: Uniform/PropUnique/EM/Rescue) | ✅ Complete |
 | 14.10 | Other chemistries: CB_UMI_Complex, SmartSeq (SE + PE fragment counts) | ✅ Complete |
@@ -347,4 +359,25 @@ Single-cell quantification layered around the existing aligner: the cDNA read al
 
 **Phase 14.5–14.11 + performance** (2026-07): completed the feature-parity set — `Summary.csv` (STARsolo-faithful, CellRanger funnel split to its own file), `--soloCellFilter` CellRanger2.2/TopCells/**EmptyDrops_CR** (Monte-Carlo ambient rescue in the `filtered/` writer), `--soloFeatures` **GeneFull/SJ/Velocyto** (spliced/unspliced/ambiguous per Sullivan 2025), `--soloMultiMappers` Uniform/PropUnique/EM/Rescue, chemistries **CB_UMI_Complex** (multi-segment) and **SmartSeq** (plate-based, SE + PE fragment counts), and a rustar-vs-STARsolo SJ + multi-mapper diff harness. Performance: pipelined solo FASTQ decode, parallelized matrix build + EmptyDrops MC, libdeflate/zlib-rs for matrix gzip + BGZF, and an **O(log n + k) segment-tree gene-overlap query** (replacing STAR's linear scan — the #1 solo hotspot, ~14% wall reduction). Sparse suffix array (`--genomeSAsparseD`, byte-identical to STAR's D=2) for a 31% smaller index. 516 tests, 0 clippy warnings.
 
+**Phase 14.7, STARsolo SAM tags + `CB_samTagOut`** (2026-10): from @BenjaminDEMAILLE's #226. `--outSAMattributes` gains `CR CY UR UY CB UB gx gn sM sS sQ sF` next to `GX GN`, written in BAM output only and in the order given, as STAR does. The gene tags come from the first `--soloFeatures` entry, as STAR's `samAttrFeature`: `classifyAlign`'s per-alignment gene sets for `Gene`, gene-body overlap for `GeneFull`; a mate pair is one alignment. `CB`/`UB` come from STAR's readInfo, filled by UMI collapsing for counted reads and, as STAR's no-feature records do, with the resolved cell and raw UMI for reads with a valid barcode that are not counted (unmapped, no gene, several genes); they are written in the coordinate-sorted BAM only. `--soloType CB_samTagOut` corrects the barcode into `CB` with no counting. `--readFilesIn` takes STAR's three-file solo layout (`cDNA_read1 cDNA_read2 barcode_read`), and `--soloBarcodeReadLength` is honoured. On the 10x v2 mouse chr19 fixture every tag, with unmapped reads included, matches STARsolo on all 104,045 sorted-BAM records, in record order.
+
 **Native three-way benchmark** (2026-07, `test/aws/`): fresh single-instance EC2 comparison on a real 10x dataset (`5k_Mouse_PBMCs_5p_gem-x_GEX`, 5′ GEM-X, GRCm39-2024-A), all native x86_64, 10 threads, NVMe, page cache dropped, no BAM. Wall / peak RSS / cells: **STARsolo 2.7.11b** 87 s / 28.3 GB / 4,061; **rustar-aligner** 121 s / 25.7 GB / 3,689 (→ ~105 s with the segment-tree query merged after this run); **rustar `--genomeSAsparseD 2`** 119 s / **17.7 GB** / 3,692; **CellRanger 10.0.0** 347 s / 13.1 GB / 3,858. `Gene/raw` matrix byte-identical to STARsolo's. Supersedes the earlier Docker-emulation numbers above (those were penalized by Rosetta/virtiofs). Remaining gap to STARsolo is small and output-identical; rustar owns the memory frontier via sparse SA.
+
+---
+
+## Phase 18: DegNorm degradation normalization (not a STAR feature)
+
+| Sub-phase | Item | Status |
+|-----------|------|--------|
+| 18.1 | `--quantGeneCoverage Yes` — per-gene, per-exonic-base coverage during alignment | ✅ Complete |
+| 18.2 | `--degNormCoverageFiles` — multi-sample NMF-OA fit, DI scores, adjusted counts | ✅ Complete |
+| 18.3 | Validation against the Python DegNorm on identical coverage (human chr21, 4 samples): DI within 7e-6 | ✅ Complete |
+| 18.4 | Coverage-curve plots / estimated coverage matrices | ⬜ Not planned |
+
+**Phase 18.1–18.2** (2026-08-20): DegNorm (Xiong et al., *Genome Biology* 2019) corrects RNA-seq counts for sample- and gene-specific transcript degradation. Since the model is a rank-one over-approximation *across samples*, a Degradation Index cannot be produced inside a single alignment run; the work splits in two.
+
+Phase 1, during alignment: `--quantGeneCoverage Yes` allocates a flat `AtomicU32` array over the concatenated merged exons of every gene (transcript space) and accumulates coverage on the same unique-hit path `GeneCounts` uses (unique alignment, exactly one overlapping gene). Paired-end mate blocks are merged first, so an overlapping pair contributes one per base. Output `GeneCoverage.out.bin`: a gzip stream with magic `RSDGNCOV`, a per-gene table (length + raw count), the gene id block, and the flat coverage array. `src/quant/coverage.rs`.
+
+Phase 2, a run with `--degNormCoverageFiles`: loads N coverage files, validates a shared gene model, and runs the port in `src/degnorm/` — `nmf.rs` (leading singular triplet by power iteration on the `p x p` Gram matrix, dual-ascent NMF over-approximation, `ratio_svd`), `baseline.rs` (high-coverage filter, bin-dropping baseline search, DI with DegNorm's `+1` denominator and `[0, 0.9]` clamp), `run.rs` (initial depth factors from low-DI genes, `--degNormIter` outer rounds, sample-average DI for genes that skip baseline selection, `rayon` fan-out over genes). Writes `DegNorm.out/{DegradationIndex,AdjustedCounts,RawCounts,ScaleFactors}.tab` and `Summary.txt`.
+
+Alignment output is unchanged when `GeneCoverage` is on (asserted in `tests/degnorm.rs`). Recorded in [DIVERGENCE.md](DIVERGENCE.md) §1.5; user guide at `docs/src/content/docs/guides/degnorm.md`. The flags were moved out of `--quantMode` and `--runMode` before merging, so that STAR's parameters keep their meaning.

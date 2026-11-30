@@ -1216,7 +1216,7 @@ fn test_starsolo_gene_matrix() {
         "expected 8 resolved solo records in log, stderr was:\n{stderr}"
     );
     assert!(
-        stderr.contains("exact=8"),
+        stderr.contains("yesWLmatchExact=8"),
         "expected 8 exact CB matches in log, stderr was:\n{stderr}"
     );
 
@@ -1275,7 +1275,8 @@ fn test_starsolo_gene_matrix() {
 // ---------------------------------------------------------------------------
 // Test 9a' — Summary.csv stays STARsolo-faithful; the CellRanger mapping funnel
 // (exonic/intronic/intergenic/antisense) is split out into a separate
-// CellRanger.summary.csv (PR #90 review: keep the faithful Summary.csv unaltered).
+// CellRanger.summary.csv, written only with `--soloCellRangerSummary Yes` (a
+// rustar-aligner extension; the faithful Summary.csv is never altered).
 // Needs Gene + GeneFull — the exonic/intronic split requires both queries.
 // ---------------------------------------------------------------------------
 #[test]
@@ -1304,42 +1305,56 @@ fn test_starsolo_summary_split() {
         fs::write(&wl_path, format!("{cb}\nCCCCGGGGTTTTAAAA\n")).unwrap();
     }
 
-    let output_dir = tmpdir.path().join("out_split");
-    fs::create_dir_all(&output_dir).unwrap();
-    let prefix = format!("{}/", output_dir.display());
-    cargo_bin_cmd!("rustar-aligner")
-        .args([
-            "--runMode",
-            "alignReads",
-            "--genomeDir",
-            genome_dir.to_str().unwrap(),
-            "--readFilesIn",
-            cdna_path.to_str().unwrap(),
-            bc_path.to_str().unwrap(),
-            "--soloType",
-            "CB_UMI_Simple",
-            "--soloCBwhitelist",
-            wl_path.to_str().unwrap(),
-            "--soloCBstart",
-            "1",
-            "--soloCBlen",
-            "16",
-            "--soloUMIstart",
-            "17",
-            "--soloUMIlen",
-            "12",
-            "--soloFeatures",
-            "Gene",
-            "GeneFull",
-            "--soloStrand",
-            "Forward",
-            "--sjdbGTFfile",
-            gtf.to_str().unwrap(),
-            "--outFileNamePrefix",
-            &prefix,
-        ])
-        .assert()
-        .success();
+    // Run once with the defaults and once with the extension on.
+    let run = |name: &str, extra: &[&str]| {
+        let output_dir = tmpdir.path().join(name);
+        fs::create_dir_all(&output_dir).unwrap();
+        let prefix = format!("{}/", output_dir.display());
+        cargo_bin_cmd!("rustar-aligner")
+            .args([
+                "--runMode",
+                "alignReads",
+                "--genomeDir",
+                genome_dir.to_str().unwrap(),
+                "--readFilesIn",
+                cdna_path.to_str().unwrap(),
+                bc_path.to_str().unwrap(),
+                "--soloType",
+                "CB_UMI_Simple",
+                "--soloCBwhitelist",
+                wl_path.to_str().unwrap(),
+                "--soloCBstart",
+                "1",
+                "--soloCBlen",
+                "16",
+                "--soloUMIstart",
+                "17",
+                "--soloUMIlen",
+                "12",
+                "--soloFeatures",
+                "Gene",
+                "GeneFull",
+                "--soloStrand",
+                "Forward",
+                "--sjdbGTFfile",
+                gtf.to_str().unwrap(),
+                "--outFileNamePrefix",
+                &prefix,
+            ])
+            .args(extra)
+            .assert()
+            .success();
+        output_dir
+    };
+    // A rustar-aligner extension: nothing beyond STARsolo's files by default.
+    let default_dir = run("out_split_default", &[]);
+    assert!(
+        !default_dir
+            .join("Solo.out/Gene/CellRanger.summary.csv")
+            .exists(),
+        "CellRanger.summary.csv must be opt-in"
+    );
+    let output_dir = run("out_split", &["--soloCellRangerSummary", "Yes"]);
 
     let gene = output_dir.join("Solo.out").join("Gene");
     let summary = fs::read_to_string(gene.join("Summary.csv")).unwrap();
@@ -1447,6 +1462,7 @@ fn test_starsolo_output_format_zarr() {
     for (m, frame) in [
         ("gex", "stats_Gene"),
         ("gex", "stats_GeneFull"),
+        ("gex", "stats_Velocyto"),
         ("sj", "stats_SJ"),
     ] {
         let (obs, obsm) = obs_and_obsm_index(&store.join("mod").join(m), frame);
@@ -1568,7 +1584,7 @@ fn test_run_mode_solo_cell_filtering_on_a_scverse_store() {
     use anndata_zarr::Zarr;
     use polars::prelude::DataFrame;
 
-    let (_tmpdir, store, _cb) = run_solo_zarr(&["Gene", "GeneFull", "SJ"], &[]);
+    let (_tmpdir, store, _cb) = run_solo_zarr(&["Gene", "GeneFull", "SJ", "Velocyto"], &[]);
     let frame = |m: &str, key: &str| -> DataFrame {
         let adata = AnnData::<Zarr>::open(Zarr::open(store.join("mod").join(m)).unwrap()).unwrap();
         adata.obsm().get_item(key).unwrap().unwrap()
@@ -1602,7 +1618,7 @@ fn test_run_mode_solo_cell_filtering_on_a_scverse_store() {
             .unwrap_or_else(|_| panic!("mod/{m}/obsm/{key} has no new column"))
             .bool()
             .unwrap()
-            .into_iter()
+            .iter()
             .collect();
         // Only the first whitelist barcode has reads.
         assert_eq!(called, [Some(true), Some(false), Some(false)], "{m}/{key}");
@@ -1612,6 +1628,21 @@ fn test_run_mode_solo_cell_filtering_on_a_scverse_store() {
         &is_cell_before,
         "the run's own call is untouched"
     );
+    // Velocyto's call is the run's (Gene's call ∩ detected cells), as the MTX
+    // writer's `Velocyto/filtered/`; the re-call leaves that frame alone.
+    let velo = frame("gex", "stats_Velocyto");
+    assert!(
+        velo.column("is_cell_top1").is_err(),
+        "Velocyto is not re-called"
+    );
+    let velo_called: Vec<Option<bool>> = velo
+        .column("is_cell")
+        .unwrap()
+        .bool()
+        .unwrap()
+        .iter()
+        .collect();
+    assert_eq!(velo_called, [Some(true), Some(false), Some(false)]);
     // The frame is still indexed by obs_names after the rewrite.
     let (obs, obsm) = obs_and_obsm_index(&store.join("mod").join("gex"), "stats_Gene");
     assert_eq!(obsm, obs);
@@ -1648,7 +1679,7 @@ fn test_starsolo_cell_read_stats_in_scverse_store() {
                 .unwrap_or_else(|_| panic!("obsm/{key} has no {name}"))
                 .u64()
                 .unwrap()
-                .into_iter()
+                .iter()
                 .collect()
         };
         // All six reads carry the first barcode, exactly, and map uniquely.
@@ -1786,6 +1817,135 @@ fn test_starsolo_sj_feature() {
 }
 
 // ---------------------------------------------------------------------------
+// Test 9b2 — STARsolo stats files: Barcodes.stats by final cbMatch code, and
+// SJ Features.stats with a 1MM_multi read resolved by the posterior.
+//
+// The posterior needs the competing barcode's exact count to stay 0: a read
+// that matches it exactly but has an N in its UMI is counted as noNinUMI and
+// does not count as an exact match (`addStats`). If it did, the multi read
+// would fail cbMinP (5/6 < 0.975) and be dropped.
+// ---------------------------------------------------------------------------
+#[test]
+fn test_starsolo_stats_files() {
+    let tmpdir = TempDir::new().unwrap();
+    let genome = build_genome();
+    let fasta = write_fasta(&tmpdir, &genome);
+    let gtf = write_gtf(&tmpdir);
+    let genome_dir = tmpdir.path().join("genome");
+    build_index(&fasta, &genome_dir, "7", Some(&gtf));
+
+    let cdna_path = tmpdir.path().join("cdna.fq");
+    let barcode_path = tmpdir.path().join("barcode.fq");
+    let wl_path = tmpdir.path().join("whitelist.txt");
+    let cb = "AAAACCCCGGGGTTTT";
+    let cb2 = "AAAACCCCGGGGTTTA";
+    // Spliced across the intron [10050,10250); unspliced inside exon 1.
+    let mut spliced = genome[10025..10050].to_vec();
+    spliced.extend_from_slice(&genome[10250..10275]);
+    let exonic = genome[10000..10050].to_vec();
+    let reads: Vec<(&[u8], &str, &str)> = vec![
+        (&spliced, cb, "ACGTACGTAC"), // 4 exact reads, one molecule
+        (&spliced, cb, "ACGTACGTAC"),
+        (&spliced, cb, "ACGTACGTAC"),
+        (&spliced, cb, "ACGTACGTAC"),
+        (&spliced, "AAAACCCCGGGGTTTC", "TGCATGCATG"), // 1MM to cb and cb2
+        (&spliced, cb2, "ACGTNCGTAC"),                // exact, N in UMI
+        (&spliced, "ACACACACACACACAC", "GATCGATCGA"), // no whitelist match
+        (&exonic, cb, "CATGCATGCA"),                  // exact, no junction
+    ];
+    {
+        let mut cf = fs::File::create(&cdna_path).unwrap();
+        let mut bf = fs::File::create(&barcode_path).unwrap();
+        for (i, (seq, bc, umi)) in reads.iter().enumerate() {
+            writeln!(cf, "@r{i}").unwrap();
+            cf.write_all(seq).unwrap();
+            writeln!(cf, "\n+\n{}", "I".repeat(seq.len())).unwrap();
+            writeln!(bf, "@r{i}\n{bc}{umi}\n+\n{}", "I".repeat(26)).unwrap();
+        }
+        fs::write(&wl_path, format!("{cb}\n{cb2}\nCCCCGGGGTTTTAAAA\n")).unwrap();
+    }
+
+    let output_dir = tmpdir.path().join("out_stats");
+    fs::create_dir_all(&output_dir).unwrap();
+    let prefix = format!("{}/", output_dir.display());
+    cargo_bin_cmd!("rustar-aligner")
+        .args([
+            "--runMode",
+            "alignReads",
+            "--genomeDir",
+            genome_dir.to_str().unwrap(),
+            "--readFilesIn",
+            cdna_path.to_str().unwrap(),
+            barcode_path.to_str().unwrap(),
+            "--soloType",
+            "CB_UMI_Simple",
+            "--soloCBwhitelist",
+            wl_path.to_str().unwrap(),
+            "--soloFeatures",
+            "Gene",
+            "SJ",
+            "--soloStrand",
+            "Forward",
+            "--sjdbGTFfile",
+            gtf.to_str().unwrap(),
+            "--outFileNamePrefix",
+            &prefix,
+        ])
+        .assert()
+        .success();
+
+    let solo = output_dir.join("Solo.out");
+    let stats = |path: PathBuf| -> Vec<(String, u64)> {
+        fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|l| {
+                let mut f = l.split_whitespace();
+                let name = f.next().unwrap().to_string();
+                (name, f.next().unwrap().parse().unwrap())
+            })
+            .collect()
+    };
+    let nonzero = |v: Vec<(String, u64)>| -> Vec<(String, u64)> {
+        v.into_iter().filter(|(_, n)| *n > 0).collect()
+    };
+    let named = |v: &[(&str, u64)]| -> Vec<(String, u64)> {
+        v.iter().map(|&(n, c)| (n.to_string(), c)).collect()
+    };
+
+    let barcodes = stats(solo.join("Barcodes.stats"));
+    assert_eq!(barcodes.len(), 12, "{barcodes:?}");
+    assert_eq!(
+        nonzero(barcodes),
+        named(&[
+            ("noNinUMI", 1),
+            ("noNoWLmatch", 1),
+            ("yesWLmatchExact", 5),
+            ("yesMultWLmatchWithMM", 1),
+        ])
+    );
+
+    // SJ: the five spliced reads with a whitelisted barcode, the multi one
+    // resolved to `cb`; the exonic read has no junction.
+    let sj = stats(solo.join("SJ").join("Features.stats"));
+    assert_eq!(sj.len(), 11, "{sj:?}");
+    assert_eq!(
+        nonzero(sj),
+        named(&[
+            ("noNoFeature", 1),
+            ("yesWLmatch", 5),
+            ("yessubWLmatchExact", 4),
+            ("yessubWLmatch_UniqueFeature", 5),
+            ("yesCellBarcodes", 1),
+            ("yesUMIs", 2),
+        ])
+    );
+    let sj_matrix = fs::read_to_string(solo.join("SJ").join("raw").join("matrix.mtx")).unwrap();
+    // Whitelist order: cb2 (…TTTA) is column 1, cb column 2.
+    assert_eq!(sj_matrix.lines().last().unwrap(), "1 2 2", "{sj_matrix}");
+}
+
+// ---------------------------------------------------------------------------
 // Test 9c — STARsolo --soloMultiMappers (gene-ambiguous distribution)
 //
 // G1 and G3 share Exon1 (so a read there is ambiguous {G1,G3}); G2 has Exon2.
@@ -1884,8 +2044,9 @@ fn test_starsolo_multimappers() {
     let um = fs::read_to_string(raw.join("UniqueAndMult-Uniform.mtx")).unwrap();
     assert!(um.contains("coordinate real general"), "um header:\n{um}");
     let rows: Vec<&str> = um.lines().filter(|l| !l.starts_with('%')).skip(1).collect();
-    assert!(rows.contains(&"1 1 0.50000"), "expected G1 0.5, got:\n{um}");
-    assert!(rows.contains(&"2 1 0.50000"), "expected G3 0.5, got:\n{um}");
+    // Written as STAR's `ostream << double` does.
+    assert!(rows.contains(&"1 1 0.5"), "expected G1 0.5, got:\n{um}");
+    assert!(rows.contains(&"2 1 0.5"), "expected G3 0.5, got:\n{um}");
     assert!(rows.contains(&"3 1 1"), "expected G2 1, got:\n{um}");
 }
 
@@ -2110,9 +2271,9 @@ fn test_starsolo_smartseq_paired() {
 // ---------------------------------------------------------------------------
 // Test 9f — STARsolo Velocyto (spliced / unspliced / ambiguous)
 //
-// Three reads on gene G1, one per category: a junction-spanning read (spliced),
-// a purely intronic read (unspliced), and a wholly-exonic read with no junction
-// (ambiguous, per Sullivan 2025). Distinct UMIs → one molecule in each matrix.
+// Three reads on gene G1 (one transcript), each its own molecule: across the
+// junction and inside exon 1 are both spliced, inside the intron unspliced, as
+// STAR's model calls them (`SoloFeature_countVelocyto.cpp`).
 // ---------------------------------------------------------------------------
 #[test]
 fn test_starsolo_velocyto() {
@@ -2130,10 +2291,13 @@ fn test_starsolo_velocyto() {
     // category → cDNA read + a distinct (non-homopolymer) 12 bp UMI.
     let mut spliced = genome[10025..10050].to_vec(); // Exon1 end ...
     spliced.extend_from_slice(&genome[10250..10275]); // ... + Exon2 start → junction
+    // STAR's model (`SoloFeature_countVelocyto.cpp`) against T1 alone: a read
+    // inside exons is spliced whether or not it crosses the junction, and a
+    // read inside the intron is unspliced.
     let reads: [(Vec<u8>, &str); 3] = [
-        (spliced, "ACGTACGTACGT"),                       // spliced
+        (spliced, "ACGTACGTACGT"), // across the junction → spliced
         (genome[10100..10150].to_vec(), "TGCATGCATGCA"), // intronic → unspliced
-        (genome[10000..10050].to_vec(), "GATCGATCGATC"), // exonic, no junction → ambiguous
+        (genome[10000..10050].to_vec(), "GATCGATCGATC"), // inside exon 1 → spliced
     ];
     {
         let mut cf = fs::File::create(&cdna_path).unwrap();
@@ -2147,11 +2311,20 @@ fn test_starsolo_velocyto() {
         fs::write(&wl_path, format!("{cb}\nCCCCGGGGTTTTAAAA\n")).unwrap();
     }
 
-    let output_dir = tmpdir.path().join("out_velo");
-    fs::create_dir_all(&output_dir).unwrap();
-    let prefix = format!("{}/", output_dir.display());
-    cargo_bin_cmd!("rustar-aligner")
-        .args([
+    // Gene alone, then GeneFull first with CB/UB: the tags then read
+    // GeneFull's readInfo and Velocyto the Gene feature's, as in STAR.
+    for (tag, features, tags) in [
+        ("gene", &["Gene", "Velocyto"][..], false),
+        (
+            "genefull_first",
+            &["GeneFull", "Gene", "Velocyto"][..],
+            true,
+        ),
+    ] {
+        let output_dir = tmpdir.path().join(format!("out_velo_{tag}"));
+        fs::create_dir_all(&output_dir).unwrap();
+        let prefix = format!("{}/", output_dir.display());
+        let mut args = vec![
             "--runMode",
             "alignReads",
             "--genomeDir",
@@ -2171,38 +2344,66 @@ fn test_starsolo_velocyto() {
             "17",
             "--soloUMIlen",
             "12",
-            "--soloFeatures",
-            "Velocyto",
             "--soloStrand",
             "Forward",
             "--sjdbGTFfile",
             gtf.to_str().unwrap(),
             "--outFileNamePrefix",
             &prefix,
-        ])
-        .assert()
-        .success();
+            "--soloFeatures",
+        ];
+        args.extend_from_slice(features);
+        if tags {
+            args.extend_from_slice(&[
+                "--outSAMtype",
+                "BAM",
+                "SortedByCoordinate",
+                "--outSAMattributes",
+                "NH",
+                "CB",
+                "UB",
+            ]);
+        }
+        cargo_bin_cmd!("rustar-aligner")
+            .args(&args)
+            .assert()
+            .success();
 
-    let raw = output_dir.join("Solo.out").join("Velocyto").join("raw");
-    // Each category matrix holds exactly its one molecule for G1 (row 1, col 1).
-    for name in ["spliced", "unspliced", "ambiguous"] {
-        let m = fs::read_to_string(raw.join(format!("{name}.mtx"))).unwrap();
-        assert_eq!(
-            m.lines().last().unwrap(),
-            "1 1 1",
-            "{name}.mtx should have G1=1:\n{m}"
-        );
+        // One (G1, cell) row in every matrix, zeros included, as STAR writes
+        // them; the cell is called, so the filtered matrices hold it too.
+        let velo = output_dir.join("Solo.out").join("Velocyto");
+        for (dir, n_cells) in [("raw", 2), ("filtered", 1)] {
+            for (name, want) in [
+                ("spliced", "1 1 2"),
+                ("unspliced", "1 1 1"),
+                ("ambiguous", "1 1 0"),
+            ] {
+                let m = fs::read_to_string(velo.join(dir).join(format!("{name}.mtx"))).unwrap();
+                assert_eq!(
+                    m.lines().nth(2).unwrap(),
+                    format!("1 {n_cells} 1"),
+                    "{tag} {dir}/{name}.mtx header:\n{m}"
+                );
+                assert_eq!(
+                    m.lines().last().unwrap(),
+                    want,
+                    "{tag} {dir}/{name}.mtx:\n{m}"
+                );
+            }
+        }
+        let filtered_barcodes =
+            fs::read_to_string(velo.join("filtered").join("barcodes.tsv")).unwrap();
+        assert_eq!(filtered_barcodes, format!("{cb}\n"), "{tag}");
     }
 }
 
 // ---------------------------------------------------------------------------
-// Test 9f — Velocyto fold mode (`--soloVelocytoAmbiguous no`): exon-only
-// molecules are folded into spliced and no `ambiguous.mtx` is written
-// (cf. He, Soneson & Patro 2023). Same fixture as Test 9 but the exon-only
-// molecule (distinct UMI) lands in spliced, giving G1 = 2 there.
+// Test 9f2 — Velocyto ambiguous molecules: with a retained-intron isoform, a
+// read in the intron is exonic in one transcript and intronic in the other,
+// which STAR calls ambiguous (`SoloFeature_countVelocyto.cpp:125-133`).
 // ---------------------------------------------------------------------------
 #[test]
-fn test_starsolo_velocyto_fold_ambiguous() {
+fn test_starsolo_velocyto_retained_intron_is_ambiguous() {
     let tmpdir = TempDir::new().unwrap();
     let genome = build_genome();
     let fasta = write_fasta(&tmpdir, &genome);
@@ -2216,10 +2417,12 @@ fn test_starsolo_velocyto_fold_ambiguous() {
     let cb = "AAAACCCCGGGGTTTT";
     let mut spliced = genome[10025..10050].to_vec();
     spliced.extend_from_slice(&genome[10250..10275]);
+    // With T2 retaining the intron, the intronic read is exonic in T2 and
+    // intronic in T1: ambiguous. The other two are spliced in both.
     let reads: [(Vec<u8>, &str); 3] = [
         (spliced, "ACGTACGTACGT"),                       // spliced
-        (genome[10100..10150].to_vec(), "TGCATGCATGCA"), // intronic → unspliced
-        (genome[10000..10050].to_vec(), "GATCGATCGATC"), // exonic, no junction → ambiguous
+        (genome[10100..10150].to_vec(), "TGCATGCATGCA"), // T1 intron, T2 exon → ambiguous
+        (genome[10000..10050].to_vec(), "GATCGATCGATC"), // spliced
     ];
     {
         let mut cf = fs::File::create(&cdna_path).unwrap();
@@ -2233,7 +2436,16 @@ fn test_starsolo_velocyto_fold_ambiguous() {
         fs::write(&wl_path, format!("{cb}\nCCCCGGGGTTTTAAAA\n")).unwrap();
     }
 
-    let output_dir = tmpdir.path().join("out_velo_fold");
+    // T2: the same gene with the intron retained.
+    {
+        let mut f = fs::OpenOptions::new().append(true).open(&gtf).unwrap();
+        writeln!(
+            f,
+            "chr1\ttest\texon\t10001\t10300\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T2\";"
+        )
+        .unwrap();
+    }
+    let output_dir = tmpdir.path().join("out_velo_retained");
     fs::create_dir_all(&output_dir).unwrap();
     let prefix = format!("{}/", output_dir.display());
     cargo_bin_cmd!("rustar-aligner")
@@ -2258,9 +2470,8 @@ fn test_starsolo_velocyto_fold_ambiguous() {
             "--soloUMIlen",
             "12",
             "--soloFeatures",
+            "Gene",
             "Velocyto",
-            "--soloVelocytoAmbiguous",
-            "no",
             "--soloStrand",
             "Forward",
             "--sjdbGTFfile",
@@ -2272,22 +2483,14 @@ fn test_starsolo_velocyto_fold_ambiguous() {
         .success();
 
     let raw = output_dir.join("Solo.out").join("Velocyto").join("raw");
-    assert!(
-        !raw.join("ambiguous.mtx").exists(),
-        "ambiguous.mtx must not be written in fold mode"
-    );
-    let unspliced = fs::read_to_string(raw.join("unspliced.mtx")).unwrap();
-    assert_eq!(
-        unspliced.lines().last().unwrap(),
-        "1 1 1",
-        "unspliced unchanged by folding:\n{unspliced}"
-    );
-    let spliced_m = fs::read_to_string(raw.join("spliced.mtx")).unwrap();
-    assert_eq!(
-        spliced_m.lines().last().unwrap(),
-        "1 1 2",
-        "spliced should gain the folded exon-only molecule:\n{spliced_m}"
-    );
+    for (name, want) in [
+        ("spliced", "1 1 2"),
+        ("unspliced", "1 1 0"),
+        ("ambiguous", "1 1 1"),
+    ] {
+        let m = fs::read_to_string(raw.join(format!("{name}.mtx"))).unwrap();
+        assert_eq!(m.lines().last().unwrap(), want, "{name}.mtx:\n{m}");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2798,6 +3001,137 @@ fn test_sorted_bam_spills_to_disk_and_matches_unbounded_sort() {
 }
 
 // ---------------------------------------------------------------------------
+// Test — CellRanger4 TSO clip is applied per read within a batch
+//
+// The 5' TSO clip is resolved for a whole read batch in one hyalite
+// `Database::scan_all` pass (`solo::tso_clip_lens_cr4_batch`), then indexed back
+// out per read in the parallel align loop. This test interleaves TSO-bearing and
+// TSO-free reads so that any off-by-one or reordering between the batched scan
+// and the per-read loop lands a clip on the wrong read and fails here.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_starsolo_cr4_tso_clip_is_per_read_within_batch() {
+    const TSO: &str = "AAGCAGTGGTATCAACGCAGAGTACATGGG";
+
+    let tmpdir = TempDir::new().unwrap();
+    let genome = build_genome();
+    let fasta = write_fasta(&tmpdir, &genome);
+    let gtf = write_gtf(&tmpdir);
+
+    let genome_dir = tmpdir.path().join("genome");
+    build_index(&fasta, &genome_dir, "7", Some(&gtf));
+
+    let cdna_path = tmpdir.path().join("cdna.fq");
+    let barcode_path = tmpdir.path().join("barcode.fq");
+    let wl_path = tmpdir.path().join("whitelist.txt");
+
+    let cb = "AAAACCCCGGGGTTTT";
+    // Exon2 (chr1:10251-10300) — the 50 bp the cDNA part of every read carries.
+    let exon2 = String::from_utf8(genome[10250..10300].to_vec()).unwrap();
+    assert!(
+        !exon2.ends_with("AAAAAAAA"),
+        "exon2 must not end in a polyA run, or the 3' CR4 trim would confound this test"
+    );
+
+    // 12 reads, alternating TSO-prefixed and bare, each with a distinct UMI so
+    // none are deduplicated away.
+    let n_pairs = 6;
+    {
+        let mut cf = fs::File::create(&cdna_path).unwrap();
+        let mut bf = fs::File::create(&barcode_path).unwrap();
+        for i in 0..n_pairs {
+            for tso in [true, false] {
+                let name = if tso { "tso" } else { "bare" };
+                let seq = if tso {
+                    format!("{TSO}{exon2}")
+                } else {
+                    exon2.clone()
+                };
+                writeln!(cf, "@{name}{i}\n{seq}\n+\n{}", "I".repeat(seq.len())).unwrap();
+                // Distinct 10 bp UMI per record: "UMI" + 7 digits.
+                let umi = format!("ACG{:07}", i * 2 + usize::from(!tso))
+                    .replace('0', "T")
+                    .replace(['1', '2', '3', '4', '5', '6', '7', '8', '9'], "C");
+                let umi: String = umi.chars().take(10).collect();
+                writeln!(
+                    bf,
+                    "@{name}{i}\n{cb}{umi}\n+\n{}",
+                    "I".repeat(cb.len() + umi.len())
+                )
+                .unwrap();
+            }
+        }
+    }
+    fs::write(&wl_path, format!("{cb}\n")).unwrap();
+
+    let output_dir = tmpdir.path().join("out_cr4_tso");
+    fs::create_dir_all(&output_dir).unwrap();
+    let prefix = format!("{}/", output_dir.display());
+
+    cargo_bin_cmd!("rustar-aligner")
+        .args([
+            "--runMode",
+            "alignReads",
+            "--genomeDir",
+            genome_dir.to_str().unwrap(),
+            "--readFilesIn",
+            cdna_path.to_str().unwrap(),
+            barcode_path.to_str().unwrap(),
+            "--soloType",
+            "CB_UMI_Simple",
+            "--soloCBwhitelist",
+            wl_path.to_str().unwrap(),
+            "--soloCBstart",
+            "1",
+            "--soloCBlen",
+            "16",
+            "--soloUMIstart",
+            "17",
+            "--soloUMIlen",
+            "10",
+            "--sjdbGTFfile",
+            gtf.to_str().unwrap(),
+            "--clipAdapterType",
+            "CellRanger4",
+            "--outSAMtype",
+            "SAM",
+            "--outFileNamePrefix",
+            &prefix,
+        ])
+        .assert()
+        .success();
+
+    let sam = fs::read_to_string(output_dir.join("Aligned.out.sam")).unwrap();
+
+    let mut n_tso = 0;
+    let mut n_bare = 0;
+    for line in sam.lines().filter(|l| !l.starts_with('@')) {
+        let f: Vec<&str> = line.split('\t').collect();
+        let (qname, pos, cigar) = (f[0], f[3], f[5]);
+        assert_eq!(pos, "10251", "{qname}: cDNA should map to Exon2");
+
+        if qname.starts_with("tso") {
+            // The 30 nt TSO is clipped from the 5' and retained as a soft clip.
+            assert_eq!(
+                cigar, "30S50M",
+                "{qname}: TSO-bearing read should carry a 30 base 5' soft clip"
+            );
+            n_tso += 1;
+        } else {
+            assert_eq!(
+                cigar, "50M",
+                "{qname}: TSO-free read must not be clipped (a clip here means the \
+                 batched TSO scan was indexed onto the wrong read)"
+            );
+            n_bare += 1;
+        }
+    }
+    assert_eq!(n_tso, n_pairs, "every TSO read should be reported");
+    assert_eq!(n_bare, n_pairs, "every TSO-free read should be reported");
+}
+
+// ---------------------------------------------------------------------------
 // --runMode soloCellFiltering
 // ---------------------------------------------------------------------------
 
@@ -2850,9 +3184,12 @@ fn test_run_mode_solo_cell_filtering_calls_cells_from_a_raw_matrix() {
             "soloCellFiltering",
             raw.to_str().unwrap(),
             out.to_str().unwrap(),
+            // STAR's TopCells N keeps every barcode with at least the UMIs of
+            // the barcode at index N (`SoloFeature_cellFiltering.cpp:46-54`):
+            // 4 sets the threshold at the fifth deep barcode.
             "--soloCellFilter",
             "TopCells",
-            "5",
+            "4",
         ])
         .assert()
         .success();
@@ -3314,4 +3651,451 @@ fn test_window_dedup_keeps_star_transcript_order() {
         ],
         "{sam:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Test, STARsolo (Phase 14.7): CB/UB/CR/CY/UR/UY/GX/GN/sM/sS/sQ SAM tags
+// ---------------------------------------------------------------------------
+
+/// Read every record's optional tags out of a BAM as `(tag, string value)`.
+/// Integer tags are rendered decimal, so one helper covers `sM` too.
+fn bam_tag_maps(path: &Path) -> Vec<std::collections::HashMap<String, String>> {
+    use noodles::sam::alignment::record::data::field::Value;
+    let mut reader = bam::io::Reader::new(fs::File::open(path).unwrap());
+    let _header = reader.read_header().expect("BAM header readable");
+    let mut out = Vec::new();
+    for rec in reader.records() {
+        let rec = rec.expect("valid BAM record");
+        let mut map = std::collections::HashMap::new();
+        for field in rec.data().iter() {
+            let (tag, value) = field.expect("valid aux field");
+            let key = String::from_utf8(tag.as_ref().to_vec()).unwrap();
+            let rendered = match value {
+                Value::String(s) => String::from_utf8_lossy(s.as_ref()).into_owned(),
+                Value::Int8(v) => v.to_string(),
+                Value::UInt8(v) => v.to_string(),
+                Value::Int16(v) => v.to_string(),
+                Value::UInt16(v) => v.to_string(),
+                Value::Int32(v) => v.to_string(),
+                Value::UInt32(v) => v.to_string(),
+                // `B:i` arrays (sF) render as their comma-joined values.
+                Value::Array(array) => {
+                    use noodles::sam::alignment::record::data::field::value::Array as A;
+                    match array {
+                        A::Int32(values) => values
+                            .iter()
+                            .map(|v| v.expect("valid array element").to_string())
+                            .collect::<Vec<_>>()
+                            .join(","),
+                        other => format!("{other:?}"),
+                    }
+                }
+                other => format!("{other:?}"),
+            };
+            map.insert(key, rendered);
+        }
+        out.push(map);
+    }
+    out
+}
+
+/// A counting solo run with the barcode tags requested writes them on every
+/// alignment: the raw barcode/UMI and their qualities, the whole barcode read,
+/// the match code, the gene, and, from the post-counting readInfo, the
+/// corrected cell barcode and collapsed UMI.
+#[test]
+fn test_starsolo_barcode_sam_tags() {
+    check_starsolo_barcode_sam_tags(&[], false);
+}
+
+/// Both BAM outputs: the sorted one gets `CB`/`UB`, the unsorted one is
+/// streamed out before counting and carries neither (nor the private
+/// read-index tag the sorted pass reads them from).
+#[test]
+fn test_starsolo_barcode_sam_tags_with_both_bams() {
+    check_starsolo_barcode_sam_tags(&[], true);
+}
+
+/// Same run with a sort budget so small that every batch spills: the records
+/// then reach `CB`/`UB` filling through a BAM run and the k-way merge rather
+/// than straight from memory.
+#[test]
+fn test_starsolo_barcode_sam_tags_through_spilled_sort() {
+    check_starsolo_barcode_sam_tags(&["--limitBAMsortRAM", "1"], false);
+}
+
+fn check_starsolo_barcode_sam_tags(extra_args: &[&str], both_bams: bool) {
+    let tmpdir = TempDir::new().unwrap();
+    let genome = build_genome();
+    let fasta = write_fasta(&tmpdir, &genome);
+    let gtf = write_gtf(&tmpdir);
+    let genome_dir = tmpdir.path().join("genome");
+    build_index(&fasta, &genome_dir, "7", Some(&gtf));
+
+    let cdna_path = tmpdir.path().join("cdna.fq");
+    let barcode_path = tmpdir.path().join("barcode.fq");
+    let wl_path = tmpdir.path().join("whitelist.txt");
+
+    let cb = "AAAACCCCGGGGTTTT";
+    // Two UMIs one mismatch apart, 3 reads vs 1 read: 1MM_All collapses them
+    // into a single molecule, whose UMI is the higher-count one.
+    let umi_hi = "ACGTACGTAC";
+    let umi_lo = "ACGTACGTAG";
+    let n_reads = 4usize;
+    let umi_unmapped = "TTTTTGGGGG";
+    {
+        let mut cf = fs::File::create(&cdna_path).unwrap();
+        let mut bf = fs::File::create(&barcode_path).unwrap();
+        let exon1 = &genome[10000..10050];
+        for i in 0..n_reads {
+            writeln!(cf, "@read{i}").unwrap();
+            cf.write_all(exon1).unwrap();
+            writeln!(cf, "\n+\n{}", "I".repeat(50)).unwrap();
+
+            let umi = if i < 3 { umi_hi } else { umi_lo };
+            writeln!(bf, "@read{i}").unwrap();
+            writeln!(bf, "{cb}{umi}").unwrap();
+            writeln!(bf, "+\n{}", "I".repeat(26)).unwrap();
+        }
+        // An unmapped read with a valid barcode: not counted, but STAR still
+        // fills its readInfo with the cell and the raw UMI.
+        writeln!(cf, "@unmapped\n{}\n+\n{}", "N".repeat(50), "I".repeat(50)).unwrap();
+        writeln!(bf, "@unmapped\n{cb}{umi_unmapped}\n+\n{}", "I".repeat(26)).unwrap();
+    }
+    fs::write(&wl_path, format!("{cb}\nCCCCGGGGTTTTAAAA\n")).unwrap();
+
+    let output_dir = tmpdir.path().join("out_tags");
+    fs::create_dir_all(&output_dir).unwrap();
+    let prefix = format!("{}/", output_dir.display());
+
+    cargo_bin_cmd!("rustar-aligner")
+        .args([
+            "--runMode",
+            "alignReads",
+            "--genomeDir",
+            genome_dir.to_str().unwrap(),
+            "--readFilesIn",
+            cdna_path.to_str().unwrap(),
+            barcode_path.to_str().unwrap(),
+            "--soloType",
+            "CB_UMI_Simple",
+            "--soloCBwhitelist",
+            wl_path.to_str().unwrap(),
+            "--soloFeatures",
+            "Gene",
+            "--sjdbGTFfile",
+            gtf.to_str().unwrap(),
+            "--outSAMunmapped",
+            "Within",
+            "--outSAMattributes",
+            "NH",
+            "HI",
+            "AS",
+            "nM",
+            "CR",
+            "CY",
+            "UR",
+            "UY",
+            "CB",
+            "UB",
+            "GX",
+            "GN",
+            "gx",
+            "gn",
+            "sM",
+            "sS",
+            "sQ",
+            "sF",
+            "--outFileNamePrefix",
+            &prefix,
+            "--outSAMtype",
+            "BAM",
+        ])
+        .args(if both_bams {
+            &["Unsorted", "SortedByCoordinate"][..]
+        } else {
+            &["SortedByCoordinate"][..]
+        })
+        .args(extra_args)
+        .assert()
+        .success();
+
+    let bam_path = output_dir.join("Aligned.sortedByCoord.out.bam");
+    let (unmapped, tags): (Vec<_>, Vec<_>) = bam_tag_maps(&bam_path)
+        .into_iter()
+        .partition(|t| t.get("NH").map(String::as_str) == Some("0"));
+    assert_eq!(tags.len(), n_reads, "expected one record per mapped read");
+    assert_eq!(unmapped.len(), 1, "expected the unmapped read's record");
+    let u = &unmapped[0];
+    assert_eq!(u.get("CB").map(String::as_str), Some(cb), "unmapped CB");
+    assert_eq!(
+        u.get("UB").map(String::as_str),
+        Some(umi_unmapped),
+        "unmapped UB is the raw UMI"
+    );
+    assert!(!u.contains_key("zR"), "internal zR tag leaked into the BAM");
+
+    if both_bams {
+        for t in bam_tag_maps(&output_dir.join("Aligned.out.bam")) {
+            for tag in ["CB", "UB", "zR"] {
+                assert!(!t.contains_key(tag), "{tag} in the unsorted BAM: {t:?}");
+            }
+            assert_eq!(t.get("CR").map(String::as_str), Some(cb));
+        }
+    }
+
+    let mut collapsed = 0usize;
+    for t in &tags {
+        assert_eq!(t.get("CR").map(String::as_str), Some(cb));
+        assert_eq!(
+            t.get("CY").map(String::as_str),
+            Some("I".repeat(16).as_str())
+        );
+        assert_eq!(t.get("CB").map(String::as_str), Some(cb), "corrected CB");
+        assert_eq!(t.get("GX").map(String::as_str), Some("G1"));
+        assert_eq!(t.get("GN").map(String::as_str), Some("G1"));
+        // Per-alignment gene lists: one gene here, so the same value as GX/GN.
+        assert_eq!(t.get("gx").map(String::as_str), Some("G1"));
+        assert_eq!(t.get("gn").map(String::as_str), Some("G1"));
+        // sF = (overlap type, genes for the read) = (exonic sense, 1).
+        assert_eq!(t.get("sF").map(String::as_str), Some("1,1"));
+        // Exact whitelist match → STAR's cbMatch code 0.
+        assert_eq!(t.get("sM").map(String::as_str), Some("0"));
+        // sS/sQ carry the whole barcode read.
+        assert_eq!(t.get("sS").unwrap().len(), 26);
+        assert_eq!(
+            t.get("sQ").map(String::as_str),
+            Some("I".repeat(26).as_str())
+        );
+
+        let ur = t.get("UR").expect("UR tag");
+        assert!(ur == umi_hi || ur == umi_lo, "unexpected raw UMI {ur}");
+        assert_eq!(
+            t.get("UY").map(String::as_str),
+            Some("I".repeat(10).as_str())
+        );
+        // Every read collapses onto the 3-read UMI.
+        assert_eq!(
+            t.get("UB").map(String::as_str),
+            Some(umi_hi),
+            "collapsed UB"
+        );
+        if ur == umi_lo {
+            collapsed += 1;
+        }
+        // The private read-index tag never reaches the output.
+        assert!(!t.contains_key("zR"), "internal zR tag leaked into the BAM");
+    }
+    assert_eq!(
+        collapsed, 1,
+        "expected the single low-count UMI to be corrected"
+    );
+}
+
+/// `--soloType CB_samTagOut` corrects the barcode as the read is processed and
+/// counts nothing: CB comes out without a sorted BAM or a gene model, and no
+/// `Solo.out` directory is written.
+#[test]
+fn test_solo_cb_sam_tag_out() {
+    let tmpdir = TempDir::new().unwrap();
+    let genome = build_genome();
+    let fasta = write_fasta(&tmpdir, &genome);
+    let genome_dir = tmpdir.path().join("genome");
+    build_index(&fasta, &genome_dir, "7", None);
+
+    let cdna_path = tmpdir.path().join("cdna.fq");
+    let barcode_path = tmpdir.path().join("barcode.fq");
+    let wl_path = tmpdir.path().join("whitelist.txt");
+
+    let cb = "AAAACCCCGGGGTTTT";
+    // One exact barcode, one a single mismatch away (corrected under 1MM), one
+    // unrelated (no match → CB:Z:-).
+    let observed = [cb, "AAAACCCCGGGGTTTA", "TTTTGGGGCCCCAAAA"];
+    {
+        let mut cf = fs::File::create(&cdna_path).unwrap();
+        let mut bf = fs::File::create(&barcode_path).unwrap();
+        let exon1 = &genome[10000..10050];
+        for (i, bc) in observed.iter().enumerate() {
+            writeln!(cf, "@read{i}").unwrap();
+            cf.write_all(exon1).unwrap();
+            writeln!(cf, "\n+\n{}", "I".repeat(50)).unwrap();
+            writeln!(bf, "@read{i}").unwrap();
+            writeln!(bf, "{bc}ACGTACGTAC").unwrap();
+            writeln!(bf, "+\n{}", "I".repeat(26)).unwrap();
+        }
+    }
+    fs::write(&wl_path, format!("{cb}\nCCCCGGGGTTTTAAAA\n")).unwrap();
+
+    let output_dir = tmpdir.path().join("out_tagout");
+    fs::create_dir_all(&output_dir).unwrap();
+    let prefix = format!("{}/", output_dir.display());
+
+    cargo_bin_cmd!("rustar-aligner")
+        .args([
+            "--runMode",
+            "alignReads",
+            "--genomeDir",
+            genome_dir.to_str().unwrap(),
+            "--readFilesIn",
+            cdna_path.to_str().unwrap(),
+            barcode_path.to_str().unwrap(),
+            "--soloType",
+            "CB_samTagOut",
+            "--soloCBwhitelist",
+            wl_path.to_str().unwrap(),
+            "--soloCBmatchWLtype",
+            "1MM",
+            "--outSAMtype",
+            "BAM",
+            "Unsorted",
+            "--outSAMattributes",
+            "NH",
+            "HI",
+            "CR",
+            "UR",
+            "CB",
+            "sM",
+            "--outFileNamePrefix",
+            &prefix,
+        ])
+        .assert()
+        .success();
+
+    let tags = bam_tag_maps(&output_dir.join("Aligned.out.bam"));
+    assert_eq!(tags.len(), observed.len());
+    let by_cr: std::collections::HashMap<&str, &std::collections::HashMap<String, String>> =
+        tags.iter().map(|t| (t["CR"].as_str(), t)).collect();
+
+    // Exact match: cbMatch 0, corrected to itself.
+    assert_eq!(by_cr[cb]["CB"], cb);
+    assert_eq!(by_cr[cb]["sM"], "0");
+    // One mismatch: corrected to the whitelist barcode, cbMatch 1.
+    assert_eq!(by_cr["AAAACCCCGGGGTTTA"]["CB"], cb);
+    assert_eq!(by_cr["AAAACCCCGGGGTTTA"]["sM"], "1");
+    // No match within one edit: "-" and cbMatch -1.
+    assert_eq!(by_cr["TTTTGGGGCCCCAAAA"]["CB"], "-");
+    assert_eq!(by_cr["TTTTGGGGCCCCAAAA"]["sM"], "-1");
+    // No UB (there is no UMI collapsing at all) and no count matrices.
+    assert!(tags.iter().all(|t| !t.contains_key("UB")));
+    // No count matrices: STAR writes only Barcodes.stats (`Solo::processAndOutput`).
+    assert_eq!(
+        solo_out_files(&output_dir),
+        ["Barcodes.stats"],
+        "CB_samTagOut writes only Barcodes.stats"
+    );
+}
+
+/// Paired-end cDNA with a separate barcode read
+/// (`--readFilesIn cDNA_read1 cDNA_read2 barcode_read`): both mates align as a
+/// pair and both carry the barcode tags. Run under `CB_samTagOut`, which STAR
+/// documents for exactly this three-file layout.
+#[test]
+fn test_solo_paired_cdna_with_separate_barcode_read() {
+    let tmpdir = TempDir::new().unwrap();
+    let genome = build_genome();
+    let fasta = write_fasta(&tmpdir, &genome);
+    let genome_dir = tmpdir.path().join("genome");
+    build_index(&fasta, &genome_dir, "7", None);
+
+    let mate1_path = tmpdir.path().join("mate1.fq");
+    let mate2_path = tmpdir.path().join("mate2.fq");
+    let barcode_path = tmpdir.path().join("barcode.fq");
+    let wl_path = tmpdir.path().join("whitelist.txt");
+    let cb = "AAAACCCCGGGGTTTT";
+    let n_pairs = 4usize;
+    {
+        let mut f1 = fs::File::create(&mate1_path).unwrap();
+        let mut f2 = fs::File::create(&mate2_path).unwrap();
+        let mut fb = fs::File::create(&barcode_path).unwrap();
+        for i in 0..n_pairs {
+            // FR pair: mate 1 forward at p, mate 2 the reverse complement of the
+            // fragment's right end.
+            let p = 500 + i * 200;
+            let seq1 = &genome[p..p + 50];
+            let seq2 = rc(&genome[p + 150..p + 200]);
+
+            writeln!(f1, "@pair{i}").unwrap();
+            f1.write_all(seq1).unwrap();
+            writeln!(f1, "\n+\n{}", "I".repeat(50)).unwrap();
+            writeln!(f2, "@pair{i}").unwrap();
+            f2.write_all(&seq2).unwrap();
+            writeln!(f2, "\n+\n{}", "I".repeat(50)).unwrap();
+            writeln!(fb, "@pair{i}").unwrap();
+            writeln!(fb, "{cb}ACGTACGTAC").unwrap();
+            writeln!(fb, "+\n{}", "I".repeat(26)).unwrap();
+        }
+    }
+    fs::write(&wl_path, format!("{cb}\nCCCCGGGGTTTTAAAA\n")).unwrap();
+
+    let output_dir = tmpdir.path().join("out_pe_solo");
+    fs::create_dir_all(&output_dir).unwrap();
+    let prefix = format!("{}/", output_dir.display());
+
+    cargo_bin_cmd!("rustar-aligner")
+        .args([
+            "--runMode",
+            "alignReads",
+            "--genomeDir",
+            genome_dir.to_str().unwrap(),
+            "--readFilesIn",
+            mate1_path.to_str().unwrap(),
+            mate2_path.to_str().unwrap(),
+            barcode_path.to_str().unwrap(),
+            "--soloType",
+            "CB_samTagOut",
+            "--soloCBwhitelist",
+            wl_path.to_str().unwrap(),
+            "--soloCBmatchWLtype",
+            "1MM",
+            "--outSAMtype",
+            "BAM",
+            "Unsorted",
+            "--outSAMattributes",
+            "NH",
+            "HI",
+            "CR",
+            "UR",
+            "CB",
+            "sM",
+            "sS",
+            "--outFileNamePrefix",
+            &prefix,
+        ])
+        .assert()
+        .success();
+
+    let tags = bam_tag_maps(&output_dir.join("Aligned.out.bam"));
+    // Two records (one per mate) for every pair.
+    assert_eq!(tags.len(), n_pairs * 2, "expected both mates per pair");
+    for t in &tags {
+        assert_eq!(t.get("CR").map(String::as_str), Some(cb));
+        assert_eq!(t.get("CB").map(String::as_str), Some(cb));
+        assert_eq!(t.get("UR").map(String::as_str), Some("ACGTACGTAC"));
+        assert_eq!(t.get("sM").map(String::as_str), Some("0"));
+        // sS is the whole barcode read, not either cDNA mate.
+        assert_eq!(t.get("sS").map(|s| s.len()), Some(26));
+    }
+    assert_eq!(solo_out_files(&output_dir), ["Barcodes.stats"]);
+}
+
+/// The files under `<prefix>Solo.out/`, relative and sorted.
+fn solo_out_files(output_dir: &Path) -> Vec<String> {
+    let root = output_dir.join("Solo.out");
+    let mut out = Vec::new();
+    let mut stack = vec![root.clone()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else {
+                out.push(p.strip_prefix(&root).unwrap().display().to_string());
+            }
+        }
+    }
+    out.sort();
+    out
 }

@@ -16,11 +16,14 @@
 //!       obs (whitelist barcodes),
 //!       var (gene_id + gene_name, feature_types)
 //!       obsm/stats_<Feature>       per-barcode reads/UMIs/genes + is_cell
+//!                                  (stats_Velocyto: the run's call, never re-called)
 //!                                  (+ the CellReads.stats counters with --soloCellReadStats CB)
-//!       uns/summary/<Feature>/…    the Summary.csv statistics, unformatted
+//!       uns/summary/<Feature>/…    the Summary.csv statistics, unformatted, and
+//!                                  the Features.stats counters under `stats`
 //!       uns/cellranger_summary     CellRanger.summary.csv (Gene + GeneFull)
 //!       uns/cell_reads_not_in_passlist  CellReads.stats' CBnotInPasslist row
-//!     sj/                          cells × junctions, layers/{SJ,SJ_CSC}
+//!     sj/                          cells × junctions, layers/{SJ,SJ_CSC},
+//!                                  uns/summary/SJ
 //! ```
 //!
 //! Without `--soloFeatures SJ` there is no second modality to wrap, so the
@@ -111,7 +114,8 @@ mod zarr {
     use crate::solo::SoloContext;
     use crate::solo::cell_reads::CellReadStats;
     use crate::solo::count::{
-        CellCounts, CellStat, FeatureSummary, MultiMethod, cells_to_csr, multi_matrices,
+        CellCounts, CellStat, CellSummary, FeatureSummary, MultiMethod, SummaryContext,
+        cells_to_csr, multi_matrices,
     };
     use crate::solo::whitelist::CbWhitelist;
     use anndata::backend::{AttributeOp, Value};
@@ -170,7 +174,8 @@ mod zarr {
         let n_genes = ctx.gene_ann.gene_ids.len();
         let opts = crate::solo::count::CountOptions::from_params(params);
         let multi_methods = MultiMethod::parse_list(&params.solo_multi_mappers);
-        let funnel = crate::solo::count::MappingFunnel::collect(ctx, align_stats);
+        let summary_run = SummaryContext::collect(ctx, params, align_stats);
+        let field3 = params.solo_out_format_features_gene_field3.as_str();
 
         let path = store_path(params)?;
         // Without the sj modality there is nothing to wrap: gex is the store root.
@@ -203,7 +208,7 @@ mod zarr {
             path.clone()
         };
         let gex = AnnData::<Zarr>::new(&gex_path).map_err(zarr_err)?;
-        gex.set_var(gene_frame(&ctx.gene_ann.gene_names)?)
+        gex.set_var(gene_frame(&ctx.gene_ann.gene_names, field3)?)
             .map_err(zarr_err)?;
         gex.set_var_names(DataFrameIndex::from(ctx.gene_ann.gene_ids.clone()))
             .map_err(zarr_err)?;
@@ -220,9 +225,12 @@ mod zarr {
         // Each layer is written as soon as it is built and dropped right after,
         // so at most a feature's matrix plus one derived matrix is in memory.
         let mut summaries: Vec<(String, Mapping)> = Vec::new();
-        for (feature, recorder) in ctx.features.iter().zip(&ctx.recorders) {
+        // The Gene feature's called cells, which Velocyto's call is drawn from.
+        let mut gene_called: Option<Vec<u32>> = None;
+        for (fi, (feature, recorder)) in ctx.features.iter().zip(&ctx.recorders).enumerate() {
             let name = feature.dir_name().to_string();
-            let cells = crate::solo::count::dedup_cells(ctx, recorder, &opts);
+            let (cells, dedup) =
+                crate::solo::count::dedup_cells(ctx, recorder, &opts, ctx.read_info[fi].as_ref());
             let stats: Vec<CellStat> = cells
                 .iter()
                 .map(CellCounts::stat)
@@ -231,28 +239,39 @@ mod zarr {
             let matrix = cells_to_csr(&cells, n_obs, n_genes)?;
             drop(cells);
             let called = call_cells(&stats, &matrix, n_genes, params)?;
+            if *feature == crate::solo::SoloFeature::Gene {
+                gene_called.clone_from(&called);
+            }
 
             // UniqueAndMult-<method> variants share the layer axis, so they
             // ride along as extra layers of this feature.
-            let mg = recorder.multi_gene.lock().unwrap();
-            for m in multi_matrices(&matrix, &mg, &multi_methods) {
-                let (method, mat) = m?;
-                add_layer(
-                    &gex,
-                    &format!("{name}_UniqueAndMult-{}", method.name()),
-                    mat,
-                )?;
+            let mut multi_tally = (0, 0);
+            if !multi_methods.is_empty() {
+                let (mg, tally) = crate::solo::count::multi_gene_records(ctx, recorder);
+                multi_tally = tally;
+                for m in multi_matrices(&matrix, &mg, &multi_methods) {
+                    let (method, mat) = m?;
+                    add_layer(
+                        &gex,
+                        &format!("{name}_UniqueAndMult-{}", method.name()),
+                        mat,
+                    )?;
+                }
             }
-            drop(mg);
 
-            let summary = crate::solo::count::feature_summary(
-                &stats,
-                detected(&matrix, n_genes),
-                &funnel,
-                crate::solo::count::feature_reads(ctx, *feature),
-            );
+            let st = &ctx.feature_stats[fi];
+            dedup.record(st, multi_tally, &stats);
+            let cell_summary = match &called {
+                Some(cbs) => Some(CellSummary::new(
+                    &stats,
+                    cbs,
+                    crate::solo::count::genes_in_cells(triplets(&matrix), cbs)?,
+                )),
+                None => None,
+            };
+            let summary = FeatureSummary::new(&summary_run, st, cell_summary);
             add_layer(&gex, &name, matrix)?;
-            let mut frame = stats_frame(&stats, &called, n_obs)?;
+            let mut frame = stats_frame(&stats, called.as_deref().unwrap_or_default(), n_obs)?;
             if let Some((cols, _)) = &cell_reads {
                 for (col, values) in CellReadStats::COLUMNS.iter().zip(cols) {
                     frame
@@ -263,30 +282,43 @@ mod zarr {
             gex.obsm()
                 .add(&format!("stats_{name}"), frame)
                 .map_err(zarr_err)?;
-            summaries.push((name, summary_map(&summary)));
+            summaries.push((name, summary_map(&summary, st)));
         }
 
-        // Velocyto: three more layers on the same gene axis, no separate stats.
+        // Velocyto: three more layers on the same gene axis. Cells and UMIs come
+        // from the Gene feature's readInfo, which collapsing Gene filled above.
         if ctx.velocyto_enabled {
-            let keep_ambiguous = !matches!(
-                params.solo_velocyto_ambiguous.as_str(),
-                "no" | "No" | "false"
-            );
-            let cells = crate::solo::count::velocyto_cells(
-                &ctx.velocyto_records.lock().unwrap(),
-                opts.method,
-                opts.umi_len,
-                keep_ambiguous,
-            );
-            let names = ["spliced", "unspliced", "ambiguous"];
-            for (k, name) in names
-                .iter()
-                .enumerate()
-                .take(if keep_ambiguous { 3 } else { 2 })
-            {
-                let per_cat: Vec<CellCounts> = cells.iter().map(|c| c[k].clone()).collect();
-                add_layer(&gex, name, cells_to_csr(&per_cat, n_obs, n_genes)?)?;
+            let records = std::mem::take(&mut *ctx.velocyto_records.lock().unwrap());
+            let counts = {
+                let gene_info = ctx
+                    .gene_read_info()
+                    .expect("Velocyto keeps the Gene feature's readInfo")
+                    .lock()
+                    .unwrap();
+                crate::solo::count::count_velocyto(&records, &gene_info, &ctx.gene_model)
+            };
+            for (k, name) in ["spliced", "unspliced", "ambiguous"].iter().enumerate() {
+                add_layer(&gex, name, velocyto_csr(&counts, k, n_obs, n_genes)?)?;
             }
+            // The MTX writer's `Velocyto/filtered/` cells: Gene's called cells
+            // that Velocyto detected. Decided here, at run time, as STAR does;
+            // `soloCellFiltering` leaves it alone (see `recall_cells`).
+            let called = gene_called
+                .as_deref()
+                .map(|g| crate::solo::count::velocyto_called(&records, g))
+                .unwrap_or_default();
+            gex.obsm()
+                .add(
+                    VELOCYTO_STATS,
+                    stats_frame(&velocyto_stats(&counts), &called, n_obs)?,
+                )
+                .map_err(zarr_err)?;
+            let st = &ctx.velocyto_stats;
+            crate::solo::count::record_velocyto_stats(st, &counts);
+            summaries.push((
+                "Velocyto".to_string(),
+                summary_map(&FeatureSummary::new(&summary_run, st, None), st),
+            ));
         }
 
         // gex's `uns`: the summaries are per gene feature, and the passlist-miss
@@ -303,7 +335,7 @@ mod zarr {
                 ),
             )
             .map_err(zarr_err)?;
-        if let Some(cr) = funnel.cellranger_summary() {
+        if let Some(cr) = summary_run.cellranger_summary() {
             gex.uns()
                 .add("cellranger_summary", cellranger_map(&cr))
                 .map_err(zarr_err)?;
@@ -349,12 +381,8 @@ mod zarr {
                 .enumerate()
                 .map(|(i, (k, _))| ((k.intron_start, k.intron_end), i as u32))
                 .collect();
-            let cells = crate::solo::count::sj_cells(
-                &ctx.sj_records.lock().unwrap(),
-                &row,
-                opts.method,
-                opts.umi_len,
-            );
+            let (cells, sj_counts) = crate::solo::count::sj_cells(ctx, &row, &opts);
+            sj_counts.record(&ctx.sj_stats);
             let stats: Vec<CellStat> = cells
                 .iter()
                 .map(CellCounts::stat)
@@ -371,7 +399,17 @@ mod zarr {
             sj.set_obs_names(obs_index.clone()).map_err(zarr_err)?;
             add_layer(&sj, "SJ", matrix)?;
             sj.obsm()
-                .add("stats_SJ", stats_frame(&stats, &called, n_obs)?)
+                .add(
+                    "stats_SJ",
+                    stats_frame(&stats, called.as_deref().unwrap_or_default(), n_obs)?,
+                )
+                .map_err(zarr_err)?;
+            let summary = FeatureSummary::new(&summary_run, &ctx.sj_stats, None);
+            sj.uns()
+                .add(
+                    "summary",
+                    map([("SJ", Data::from(summary_map(&summary, &ctx.sj_stats)))]),
+                )
                 .map_err(zarr_err)?;
             sj.close().map_err(zarr_err)?;
             modalities.push("sj");
@@ -442,7 +480,12 @@ mod zarr {
             let path = store_path(params)?;
             let store = Zarr::new(&path).map_err(zarr_err)?;
             let adata = AnnData::<Zarr>::new(&path).map_err(zarr_err)?;
-            adata.set_var(gene_frame(gene_names)?).map_err(zarr_err)?;
+            adata
+                .set_var(gene_frame(
+                    gene_names,
+                    &params.solo_out_format_features_gene_field3,
+                )?)
+                .map_err(zarr_err)?;
             adata
                 .set_var_names(DataFrameIndex::from(gene_ids.to_vec()))
                 .map_err(zarr_err)?;
@@ -550,7 +593,10 @@ mod zarr {
                 .obsm()
                 .keys()
                 .into_iter()
-                .filter(|k| k.starts_with("stats_"))
+                // Velocyto's call is Gene's call ∩ the cells Velocyto detected,
+                // which the store does not keep; the MTX re-call cannot redo it
+                // either, so it stays the run's.
+                .filter(|k| k.starts_with("stats_") && k != VELOCYTO_STATS)
                 .collect();
             for key in keys {
                 let feature = &key["stats_".len()..];
@@ -564,7 +610,8 @@ mod zarr {
 
                 // Cell calling only reads per-barcode UMI totals.
                 let stats = row_stats(&matrix);
-                let called = call_cells(&stats, &matrix, matrix.ncols(), params)?;
+                let called =
+                    call_cells(&stats, &matrix, matrix.ncols(), params)?.unwrap_or_default();
 
                 let mut is_cell = vec![false; matrix.nrows()];
                 for &cb in &called {
@@ -614,44 +661,96 @@ mod zarr {
     }
 
     /// The whitelist indices `--soloCellFilter` calls cells for this matrix —
-    /// the `filtered/` directory of the MatrixMarket writer, as a list. Empty
+    /// the `filtered/` directory of the MatrixMarket writer, as a list. `None`
     /// for `--soloCellFilter None`.
     fn call_cells(
         stats: &[CellStat],
         matrix: &nalgebra_sparse::CsrMatrix<u64>,
         n_features: usize,
         params: &crate::params::Parameters,
-    ) -> Result<Vec<u32>, Error> {
+    ) -> Result<Option<Vec<u32>>, Error> {
         if params
             .solo_cell_filter
             .first()
             .is_some_and(|m| m == "EmptyDrops_CR")
         {
-            // Rows are whitelist barcodes, so the row index *is* the barcode.
-            let triplets = matrix
-                .triplet_iter()
-                .map(|(cb, gene, &v)| Ok((gene as u32, cb as u32, v as u32)));
             crate::solo::count::emptydrops_called(
                 stats,
-                triplets,
+                triplets(matrix),
                 n_features,
                 &params.solo_cell_filter,
             )
+            .map(Some)
         } else {
-            Ok(
-                crate::solo::count::called_cells(stats, &params.solo_cell_filter)
-                    .unwrap_or_default(),
-            )
+            Ok(crate::solo::count::called_cells(
+                stats,
+                &params.solo_cell_filter,
+            ))
         }
     }
 
-    /// Genes with a nonzero count anywhere in the matrix.
-    fn detected(matrix: &nalgebra_sparse::CsrMatrix<u64>, n_cols: usize) -> u32 {
-        let mut seen = vec![false; n_cols];
-        for &c in matrix.col_indices() {
-            seen[c] = true;
+    /// A cells × features matrix as 0-based `(feature, cb, count)` triplets, the
+    /// MatrixMarket body's order of fields. Rows are whitelist barcodes, so the
+    /// row index *is* the barcode.
+    fn triplets(
+        matrix: &CsrMatrix<u64>,
+    ) -> impl Iterator<Item = Result<(u32, u32, u32), Error>> + '_ {
+        matrix
+            .triplet_iter()
+            .map(|(cb, gene, &v)| Ok((gene as u32, cb as u32, v as u32)))
+    }
+
+    /// obsm key of Velocyto's per-barcode stats and cell call.
+    const VELOCYTO_STATS: &str = "stats_Velocyto";
+
+    /// Per-barcode totals over all three Velocyto categories: molecules (also
+    /// standing in for reads, which Velocyto does not keep) and genes with any.
+    fn velocyto_stats(counts: &[(u32, u32, [u32; 3])]) -> Vec<CellStat> {
+        let mut stats: Vec<CellStat> = Vec::new();
+        for &(cb, _, c) in counts {
+            let n = u64::from(c.iter().sum::<u32>());
+            if n == 0 {
+                continue;
+            }
+            if stats.last().is_none_or(|s| s.cb != cb) {
+                stats.push(CellStat {
+                    cb,
+                    n_reads: 0,
+                    n_umis: 0,
+                    n_genes: 0,
+                });
+            }
+            let s = stats.last_mut().expect("pushed above");
+            s.n_reads += n;
+            s.n_umis += n;
+            s.n_genes += 1;
         }
-        seen.iter().filter(|&&s| s).count() as u32
+        stats
+    }
+
+    /// One Velocyto category (`k`: spliced, unspliced, ambiguous) of
+    /// [`crate::solo::count::count_velocyto`]'s cell-then-gene sorted counts,
+    /// as a whitelist × genes CSR. Zeros are left out.
+    fn velocyto_csr(
+        counts: &[(u32, u32, [u32; 3])],
+        k: usize,
+        n_obs: usize,
+        n_genes: usize,
+    ) -> Result<CsrMatrix<u64>, Error> {
+        let mut cells: Vec<CellCounts> = Vec::new();
+        for &(cb, gene, c) in counts.iter().filter(|(_, _, c)| c[k] > 0) {
+            if cells.last().is_none_or(|last| last.cb != cb) {
+                cells.push(CellCounts {
+                    cb,
+                    n_reads: 0,
+                    entries: Vec::new(),
+                });
+            }
+            let cell = cells.last_mut().expect("pushed above");
+            cell.entries.push((gene, u64::from(c[k])));
+            cell.n_reads += u64::from(c[k]);
+        }
+        cells_to_csr(&cells, n_obs, n_genes)
     }
 
     /// One output type's per-barcode statistics, full whitelist height: the
@@ -683,18 +782,18 @@ mod zarr {
 
     /// `var` for the gene modality (the index is set separately from `gene_ids`):
     /// `features.tsv` columns 2 and 3, named as scanpy's `read_10x_mtx` names them.
-    fn gene_frame(gene_names: &[String]) -> Result<DataFrame, Error> {
-        DataFrame::new(
-            gene_names.len(),
-            vec![
-                Column::new("gene_name".into(), gene_names),
-                Column::new(
-                    "feature_types".into(),
-                    vec!["Gene Expression"; gene_names.len()],
-                ),
-            ],
-        )
-        .map_err(|e| Error::Parameter(format!("building solo var frame: {e}")))
+    /// `field3` is `--soloOutFormatFeaturesGeneField3`; `-` drops the column, as
+    /// it does in `features.tsv`.
+    fn gene_frame(gene_names: &[String], field3: &str) -> Result<DataFrame, Error> {
+        let mut columns = vec![Column::new("gene_name".into(), gene_names)];
+        if field3 != "-" {
+            columns.push(Column::new(
+                "feature_types".into(),
+                vec![field3; gene_names.len()],
+            ));
+        }
+        DataFrame::new(gene_names.len(), columns)
+            .map_err(|e| Error::Parameter(format!("building solo var frame: {e}")))
     }
 
     /// `(var_names, var)` for the SJ modality: `chr:start-end:strand` ids plus the
@@ -741,12 +840,17 @@ mod zarr {
     }
 
     /// The `Summary.csv` statistics as an `uns` mapping — the same numbers, but
-    /// unformatted (fractions stay fractions).
-    fn summary_map(s: &FeatureSummary) -> Mapping {
-        map([
+    /// unformatted (fractions stay fractions) — plus the `Features.stats`
+    /// counters under `stats`. The called-cell figures are present only when
+    /// the feature calls cells; `frac_mapped_feature_unique_multi` only with
+    /// `--soloMultiMappers`.
+    fn summary_map(s: &FeatureSummary, stats: &crate::solo::FeatureStats) -> Mapping {
+        let mut m: std::collections::HashMap<String, Data> = [
             ("n_reads", Data::from(s.n_reads)),
             ("frac_valid_barcodes", s.frac_valid_barcodes.into()),
             ("saturation", s.saturation.into()),
+            ("q30_cb_umi", s.q30_cb_umi.into()),
+            ("q30_rna", s.q30_rna.into()),
             (
                 "frac_mapped_genome_unique_multi",
                 s.frac_mapped_genome_unique_multi.into(),
@@ -759,21 +863,40 @@ mod zarr {
                 "frac_mapped_feature_unique",
                 s.frac_mapped_feature_unique.into(),
             ),
-            ("n_cells", (s.n_cells as u64).into()),
-            ("reads_in_cells", s.reads_in_cells.into()),
-            ("frac_reads_in_cells", s.frac_reads_in_cells.into()),
-            ("mean_reads_per_cell", s.mean_reads_per_cell.into()),
-            ("median_reads_per_cell", s.median_reads_per_cell.into()),
-            ("umis_in_cells", s.umis_in_cells.into()),
-            ("mean_umis_per_cell", s.mean_umis_per_cell.into()),
-            ("median_umis_per_cell", s.median_umis_per_cell.into()),
-            ("mean_features_per_cell", s.mean_features_per_cell.into()),
-            (
-                "median_features_per_cell",
-                s.median_features_per_cell.into(),
-            ),
-            ("features_detected", u64::from(s.features_detected).into()),
-        ])
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        if let Some(v) = s.frac_mapped_feature_unique_multi {
+            m.insert("frac_mapped_feature_unique_multi".into(), v.into());
+        }
+        if let Some(c) = &s.cells {
+            for (k, v) in [
+                ("n_cells", c.n_cells),
+                ("reads_in_cells", c.reads_in_cells),
+                ("mean_reads_per_cell", c.mean_reads),
+                ("median_reads_per_cell", c.median_reads),
+                ("umis_in_cells", c.umis_in_cells),
+                ("mean_umis_per_cell", c.mean_umis),
+                ("median_umis_per_cell", c.median_umis),
+                ("mean_features_per_cell", c.mean_genes),
+                ("median_features_per_cell", c.median_genes),
+                ("features_detected", c.genes_detected),
+            ] {
+                m.insert(k.into(), v.into());
+            }
+        }
+        if let Some(v) = s.frac_reads_in_cells {
+            m.insert("frac_reads_in_cells".into(), v.into());
+        }
+        use crate::solo::FeatureStats as F;
+        let counters: std::collections::HashMap<String, Data> = F::NAMES
+            .iter()
+            .enumerate()
+            .map(|(i, n)| ((*n).to_string(), Data::from(stats.get(i))))
+            .collect();
+        m.insert("stats".into(), Mapping::from(counters).into());
+        Mapping::from(m)
     }
 
     fn cellranger_map(s: &crate::solo::count::CellRangerSummary) -> Mapping {

@@ -10,6 +10,7 @@
 
 use crate::align::transcript::Transcript;
 use crate::quant::GeneAnnotation;
+use crate::quant::transcriptome::{BlockGap, TranscriptomeIndex, block_gaps};
 use std::cell::RefCell;
 use std::str::FromStr;
 
@@ -95,41 +96,339 @@ fn strand_keeps(strand: SoloStrand, gene_is_reverse: bool, read_is_reverse: bool
     }
 }
 
-/// RNA-velocity read category (Sullivan et al. 2025 mature/nascent/ambiguous,
-/// reported as scVelo's spliced/unspliced/ambiguous).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VelocytoCategory {
-    /// Spans an exon–exon junction → processed (mature) mRNA.
-    Spliced,
-    /// No junction, but a block extends into an intron → nascent mRNA.
-    Unspliced,
-    /// No junction, all blocks wholly within exons → origin indistinguishable.
-    Ambiguous,
+/// The transcript models of STARsolo's `Gene` feature, each transcript's gene
+/// given as an index into the solo gene list (`GeneAnnotation`, the order of
+/// `features.tsv`).
+#[derive(Default)]
+pub struct GeneModel {
+    pub transcripts: TranscriptomeIndex,
+    /// Solo gene index per transcript; `u32::MAX` if the gene is not listed.
+    tr_gene: Vec<u32>,
 }
 
-/// Classify a uniquely-mapped read (assigned to gene `g` by gene-body overlap)
-/// into its velocity category from the alignment: a splice in the CIGAR means
-/// the read is mature; otherwise an aligned block that leaves the exons (into an
-/// intron) means nascent; a wholly-exonic block is ambiguous.
-pub fn velocyto_category(
+impl GeneModel {
+    /// Solo gene index of transcript `tr`; `u32::MAX` if its gene is not listed.
+    pub fn tr_gene(&self, tr: usize) -> u32 {
+        self.tr_gene[tr]
+    }
+
+    /// A model that knows only each transcript's gene, for tests of the
+    /// per-molecule steps.
+    #[cfg(test)]
+    pub(crate) fn with_tr_genes(tr_gene: Vec<u32>) -> Self {
+        Self {
+            transcripts: TranscriptomeIndex::default(),
+            tr_gene,
+        }
+    }
+
+    pub fn new(transcripts: TranscriptomeIndex, gene_ann: &GeneAnnotation) -> Self {
+        let pos: std::collections::HashMap<&str, u32> = gene_ann
+            .gene_ids
+            .iter()
+            .enumerate()
+            .map(|(i, g)| (g.as_str(), i as u32))
+            .collect();
+        let tr_gene = transcripts
+            .tr_gene_idx
+            .iter()
+            .map(|&g| {
+                transcripts
+                    .gene_ids
+                    .get(g as usize)
+                    .and_then(|id| pos.get(id.as_str()).copied())
+                    .unwrap_or(u32::MAX)
+            })
+            .collect();
+        GeneModel {
+            transcripts,
+            tr_gene,
+        }
+    }
+}
+
+/// STAR's `Gene` annotation of a read (`ReadAnnotFeature`): the genes of all
+/// its alignments (`fSet`) and of each alignment (`fAlign`), both sorted.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GeneSets {
+    pub genes: Vec<u32>,
+    pub per_align: Vec<Vec<u32>>,
+}
+
+/// STAR's `binarySearch_leLeft` (`serviceFuns.cpp:212-235`) over the
+/// transcript-relative exon starts and inclusive ends `[s0, e0, s1, e1, ...]`:
+/// `None` if `x` is outside `[X[0], X[N-1]]`, else the index of the element
+/// `<= x`, the leftmost one if several are equal. Like STAR's loop it never
+/// returns `N-1`.
+fn exon_bound_le_left(x: u64, bound: impl Fn(usize) -> u64, n: usize) -> Option<usize> {
+    if x > bound(n - 1) || x < bound(0) {
+        return None;
+    }
+    let (mut i1, mut i2) = (0usize, n - 1);
+    while i2 > i1 + 1 {
+        let i3 = usize::midpoint(i1, i2);
+        if bound(i3) > x {
+            i2 = i3;
+        } else {
+            i1 = i3;
+        }
+    }
+    while i1 > 0 && x == bound(i1 - 1) {
+        i1 -= 1;
+    }
+    Some(i1)
+}
+
+/// STAR's `alignToTranscript` (`Transcriptome_classifyAlign.cpp:8-90`), only
+/// as far as the `Gene` feature needs it: is the alignment `Concordant` with
+/// transcript `tr`, i.e. every block inside one of its exons and every splice
+/// junction exactly one of its introns.
+fn concordant_with_transcript(
+    aln: &Transcript,
+    gaps: &[BlockGap],
+    idx: &TranscriptomeIndex,
+    tr: usize,
+) -> bool {
+    let tr_s = idx.tr_start[tr];
+    let exons = &idx.tr_exons[tr];
+    let n_bounds = 2 * exons.len();
+    // exSE1: exon starts and inclusive ends, relative to the transcript start.
+    let bound = |k: usize| {
+        let e = &exons[k / 2];
+        if k.is_multiple_of(2) {
+            e.genome_start - tr_s
+        } else {
+            e.genome_end - 1 - tr_s
+        }
+    };
+    let (mut align_intronic, mut align_spans_exon_intr, mut sj_concordant) = (false, false, true);
+    let (mut ex1, mut b_e, mut e_e, mut en_s) = (0usize, 0u64, 0u64, 0u64);
+    for (iab, block) in aln.exons.iter().enumerate() {
+        let b_e_prev = b_e;
+        if block.genome_start < tr_s {
+            return false; // a 2nd mate protruding to the left of the 1st
+        }
+        let b_s = block.genome_start - tr_s;
+        b_e = block.genome_end - 1 - tr_s;
+        let mate_start = iab == 0 || block.i_frag != aln.exons[iab - 1].i_frag; // canonSJ -3
+        if mate_start {
+            match exon_bound_le_left(b_s, bound, n_bounds) {
+                Some(i) => ex1 = i / 2,
+                None => return false,
+            }
+        } else if gaps.get(iab - 1) == Some(&BlockGap::Junction) {
+            if b_e_prev == e_e && b_s == en_s {
+                ex1 += 1; // the junction is this transcript's intron
+            } else {
+                sj_concordant = false;
+                match exon_bound_le_left(b_s, bound, n_bounds) {
+                    Some(i) => ex1 = i / 2,
+                    None => return false,
+                }
+            }
+        }
+        e_e = bound(2 * ex1 + 1);
+        en_s = if ex1 + 1 < exons.len() {
+            bound(2 * (ex1 + 1))
+        } else {
+            0
+        };
+        if b_s <= e_e {
+            if b_e > e_e {
+                align_spans_exon_intr = true;
+            }
+        } else {
+            if b_e >= en_s {
+                align_spans_exon_intr = true;
+            }
+            align_intronic = true;
+        }
+    }
+    sj_concordant && !align_spans_exon_intr && !align_intronic
+}
+
+/// STAR's `Transcriptome::classifyAlign` for the `Gene` feature
+/// (`Transcriptome_classifyAlign.cpp:173-275`): for each alignment, walk back
+/// from the last transcript starting at or before it while the running
+/// maximum of transcript ends still reaches the alignment's end, and collect
+/// the genes of the transcripts on the `--soloStrand` strand that contain it
+/// and are concordant with it.
+pub fn classify_align(
+    transcripts: &[Transcript],
+    model: &GeneModel,
+    strand: SoloStrand,
+) -> GeneSets {
+    let idx = &model.transcripts;
+    let mut sets = GeneSets {
+        genes: Vec::new(),
+        per_align: vec![Vec::new(); transcripts.len()],
+    };
+    if idx.tr_starts_sorted.is_empty() {
+        return sets;
+    }
+    for (iag, aln) in transcripts.iter().enumerate() {
+        let (Some(first), Some(last)) = (aln.exons.first(), aln.exons.last()) else {
+            continue;
+        };
+        // binarySearch1a: the last transcript whose start is <= the align start.
+        let pp = idx
+            .tr_starts_sorted
+            .partition_point(|&s| s <= first.genome_start);
+        if pp == 0 {
+            continue; // before every transcript
+        }
+        let a_g_end = last.genome_end - 1;
+        let gaps = block_gaps(aln);
+        let mut k = pp - 1;
+        loop {
+            let tr = idx.tr_order[k];
+            // `trStr==1 ? aG.Str : 1-aG.Str` against `pSolo.strand`.
+            let read_str = u32::from(aln.is_reverse);
+            let rel_str = if idx.tr_strand[tr] == 1 {
+                read_str
+            } else {
+                1 - read_str
+            };
+            let strand_ok = match strand {
+                SoloStrand::Unstranded => true,
+                SoloStrand::Forward => rel_str == 0,
+                SoloStrand::Reverse => rel_str == 1,
+            };
+            if a_g_end < idx.tr_end[tr]
+                && strand_ok
+                && concordant_with_transcript(aln, &gaps, idx, tr)
+                && model.tr_gene[tr] != u32::MAX
+            {
+                let g = model.tr_gene[tr];
+                sets.genes.push(g);
+                sets.per_align[iag].push(g);
+            }
+            // `while (trEmax[tr1]>=aGend && tr1>0)`
+            if !(idx.tr_end_max_sorted[k] > a_g_end && k > 0) {
+                break;
+            }
+            k -= 1;
+        }
+        sets.per_align[iag].sort_unstable();
+        sets.per_align[iag].dedup();
+    }
+    sets.genes.sort_unstable();
+    sets.genes.dedup();
+    sets
+}
+
+/// STAR's `GeneFull` annotation of a read (`Transcriptome_geneFullAlignOverlap.cpp`):
+/// per alignment, the genes whose body overlaps one of its blocks on the strand
+/// `--soloStrand` keeps.
+pub fn gene_full_sets(
     transcripts: &[Transcript],
     gene_ann: &GeneAnnotation,
-    g: u32,
-) -> VelocytoCategory {
-    if transcripts.iter().any(|t| t.n_junction > 0) {
-        return VelocytoCategory::Spliced;
+    strand: SoloStrand,
+) -> GeneSets {
+    let mut sets = GeneSets {
+        genes: Vec::new(),
+        per_align: vec![Vec::new(); transcripts.len()],
+    };
+    let mut raw = Vec::new();
+    for (iag, tr) in transcripts.iter().enumerate() {
+        gene_ann.overlapping_genes_full_into(tr, &mut raw);
+        for &g in &raw {
+            if strand_keeps(strand, gene_ann.gene_is_reverse[g], tr.is_reverse) {
+                sets.per_align[iag].push(g as u32);
+                sets.genes.push(g as u32);
+            }
+        }
     }
-    let g = g as usize;
-    let all_exonic = transcripts.iter().all(|t| {
-        t.exons
-            .iter()
-            .all(|e| gene_ann.block_is_exonic(g, e.genome_start, e.genome_end))
-    });
-    if all_exonic {
-        VelocytoCategory::Ambiguous
-    } else {
-        VelocytoCategory::Unspliced
+    sets.genes.sort_unstable();
+    sets.genes.dedup();
+    sets
+}
+
+/// The Velocyto annotation of one uniquely mapped alignment (STAR's
+/// `trVelocytoType`, `Transcriptome_classifyAlign.cpp:227-258`; strand
+/// filter `:207-209`): for every transcript that contains it on a strand
+/// `--soloStrand` keeps, the transcript (an index into `model.transcripts`)
+/// and STAR's `reAnn1` type bits from `alignToTranscriptMinOverlap` with
+/// velocyto's 5-base flank.
+/// A spliced alignment leaves out a transcript whose intron one of its blocks
+/// runs into (its junctions are not compared with the transcript's). Sorted
+/// by transcript, as `SoloReadFeature_record.cpp:164-165` sorts it.
+///
+/// The alignment's blocks are its exons merged across indels, mate by mate,
+/// in transcript order (STAR expands a block over `canonSJ` -1/-2, not the
+/// mate gap -3); `sjYes` is whether any mate crosses a junction.
+pub fn velocyto_transcript_types(
+    aln: &Transcript,
+    model: &GeneModel,
+    strand: SoloStrand,
+) -> Vec<(u32, u8)> {
+    use crate::quant::splice_status::{MIN_OVERLAP_MINUS_ONE, align_to_transcript_min_overlap};
+    let idx = &model.transcripts;
+    let mut out = Vec::new();
+    let (Some(first), Some(last)) = (aln.exons.first(), aln.exons.last()) else {
+        return out;
+    };
+    if idx.tr_starts_sorted.is_empty() {
+        return out;
     }
+    // Blocks: exons merged across indels within a mate.
+    let gaps = block_gaps(aln);
+    let mut blocks: Vec<(u64, u64)> = Vec::with_capacity(aln.exons.len());
+    let mut has_junction = false;
+    for (i, e) in aln.exons.iter().enumerate() {
+        let joins = i > 0
+            && e.i_frag == aln.exons[i - 1].i_frag
+            && gaps.get(i - 1) != Some(&BlockGap::Junction);
+        if i > 0 && e.i_frag == aln.exons[i - 1].i_frag && !joins {
+            has_junction = true;
+        }
+        match blocks.last_mut() {
+            Some(b) if joins => b.1 = e.genome_end - 1,
+            _ => blocks.push((e.genome_start, e.genome_end - 1)),
+        }
+    }
+    // STAR's transcript walk (`binarySearch1a`, then back while `trEmax` covers
+    // the alignment end), with the `--soloStrand` filter applied before the
+    // Velocyto call, as in `classifyAlign`.
+    let pp = idx
+        .tr_starts_sorted
+        .partition_point(|&s| s <= first.genome_start);
+    if pp == 0 {
+        return out;
+    }
+    let a_g_end = last.genome_end - 1;
+    let read_str = u32::from(aln.is_reverse);
+    let mut k = pp - 1;
+    loop {
+        let tr = idx.tr_order[k];
+        let rel_str = if idx.tr_strand[tr] == 1 {
+            read_str
+        } else {
+            1 - read_str
+        };
+        let strand_ok = match strand {
+            SoloStrand::Unstranded => true,
+            SoloStrand::Forward => rel_str == 0,
+            SoloStrand::Reverse => rel_str == 1,
+        };
+        if a_g_end < idx.tr_end[tr]
+            && strand_ok
+            && let Some(status) = align_to_transcript_min_overlap(
+                &blocks,
+                has_junction,
+                &idx.tr_exons[tr],
+                MIN_OVERLAP_MINUS_ONE,
+            )
+        {
+            out.push((tr as u32, status.type_bits()));
+        }
+        if !(idx.tr_end_max_sorted[k] > a_g_end && k > 0) {
+            break;
+        }
+        k -= 1;
+    }
+    out.sort_unstable_by_key(|&(tr, _)| tr);
+    out
 }
 
 /// CellRanger-style positional region of a uniquely-mapped read (independent of
@@ -183,6 +482,7 @@ fn assignment_of(sense_genes: &[usize]) -> GeneAssignment {
 pub fn classify_read(
     transcripts: &[Transcript],
     gene_ann: &GeneAnnotation,
+    model: &GeneModel,
     strand: SoloStrand,
     want_exon: bool,
     want_body: bool,
@@ -217,29 +517,20 @@ pub fn classify_read(
                 // `body_anti_any` tracks an antisense-only body hit.
                 let (mut exon_any, mut body_any, mut body_anti_any) = (false, false, false);
 
+                // The `Gene` feature's genes: those whose transcripts the
+                // alignments are concordant with (STAR's `classifyAlign`).
+                if want_exon {
+                    exon_s.extend(
+                        classify_align(transcripts, model, strand)
+                            .genes
+                            .iter()
+                            .map(|&g| g as usize),
+                    );
+                }
                 for tr in transcripts {
                     if want_exon {
                         gene_ann.overlapping_genes_into(tr, &mut raw);
-                        for &g in raw.iter() {
-                            exon_any = true;
-                            // STAR's Gene feature requires the alignment to be
-                            // *concordant* with the gene, not merely to overlap an
-                            // exon: every aligned block must lie wholly within the
-                            // gene's exons. A read whose block extends past an exon
-                            // boundary into an intron (no matching splice) is NOT a
-                            // Gene read (it may still be GeneFull/intronic). Pure
-                            // exon-overlap over-assigns such boundary reads — the
-                            // measured rustar-vs-STAR divergence.
-                            let concordant = tr
-                                .exons
-                                .iter()
-                                .all(|b| gene_ann.block_is_exonic(g, b.genome_start, b.genome_end));
-                            if concordant
-                                && strand_keeps(strand, gene_ann.gene_is_reverse[g], tr.is_reverse)
-                            {
-                                exon_s.push(g);
-                            }
-                        }
+                        exon_any |= !raw.is_empty();
                     }
                     if want_body {
                         gene_ann.overlapping_genes_full_into(tr, &mut raw);
@@ -310,11 +601,20 @@ pub fn classify_read(
 pub fn assign_gene_se(
     transcripts: &[Transcript],
     gene_ann: &GeneAnnotation,
+    model: &GeneModel,
     strand: SoloStrand,
     feature: SoloFeature,
 ) -> GeneAssignment {
     let want_exon = feature == SoloFeature::Gene;
-    let class = classify_read(transcripts, gene_ann, strand, want_exon, !want_exon, false);
+    let class = classify_read(
+        transcripts,
+        gene_ann,
+        model,
+        strand,
+        want_exon,
+        !want_exon,
+        false,
+    );
     match feature {
         SoloFeature::Gene => class.gene,
         SoloFeature::GeneFull => class.gene_full,
@@ -357,9 +657,20 @@ mod tests {
     }
 
     /// G1 (+) at 100-200, G2 (-) at 300-400.
+    fn annotation_exons() -> Vec<GtfRecord> {
+        vec![gtf_exon(100, 200, '+', "G1"), gtf_exon(300, 400, '-', "G2")]
+    }
+
     fn annotation() -> GeneAnnotation {
-        let exons = vec![gtf_exon(100, 200, '+', "G1"), gtf_exon(300, 400, '-', "G2")];
-        GeneAnnotation::from_gtf_exons(&exons, &genome())
+        GeneAnnotation::from_gtf_exons(&annotation_exons(), &genome())
+    }
+
+    /// Transcript models built from the same GTF records as the annotation.
+    fn model_of(exons: &[GtfRecord], ann: &GeneAnnotation) -> GeneModel {
+        GeneModel::new(
+            TranscriptomeIndex::from_gtf_exons(exons, &genome()).unwrap(),
+            ann,
+        )
     }
 
     fn read_at(start: u64, end: u64, is_reverse: bool) -> Transcript {
@@ -390,8 +701,9 @@ mod tests {
     #[test]
     fn unmapped_when_no_transcripts() {
         let ann = annotation();
+        let model = model_of(&annotation_exons(), &ann);
         assert_eq!(
-            assign_gene_se(&[], &ann, SoloStrand::Forward, SoloFeature::Gene),
+            assign_gene_se(&[], &ann, &model, SoloStrand::Forward, SoloFeature::Gene),
             GeneAssignment::Unmapped
         );
     }
@@ -399,9 +711,10 @@ mod tests {
     #[test]
     fn forward_sense_assigns_g1() {
         let ann = annotation();
+        let model = model_of(&annotation_exons(), &ann);
         // Read on + strand overlapping G1 (a + gene).
         let tr = read_at(120, 180, false);
-        match assign_gene_se(&[tr], &ann, SoloStrand::Forward, SoloFeature::Gene) {
+        match assign_gene_se(&[tr], &ann, &model, SoloStrand::Forward, SoloFeature::Gene) {
             GeneAssignment::Gene(g) => assert_eq!(ann.gene_ids[g as usize], "G1"),
             other => panic!("expected G1, got {other:?}"),
         }
@@ -410,10 +723,11 @@ mod tests {
     #[test]
     fn forward_antisense_is_no_feature() {
         let ann = annotation();
+        let model = model_of(&annotation_exons(), &ann);
         // Read on - strand overlapping G1 (+): wrong strand under Forward.
         let tr = read_at(120, 180, true);
         assert_eq!(
-            assign_gene_se(&[tr], &ann, SoloStrand::Forward, SoloFeature::Gene),
+            assign_gene_se(&[tr], &ann, &model, SoloStrand::Forward, SoloFeature::Gene),
             GeneAssignment::NoFeature
         );
     }
@@ -421,9 +735,10 @@ mod tests {
     #[test]
     fn reverse_strand_picks_antisense() {
         let ann = annotation();
+        let model = model_of(&annotation_exons(), &ann);
         // Read on - strand overlapping G1 (+): kept under Reverse.
         let tr = read_at(120, 180, true);
-        match assign_gene_se(&[tr], &ann, SoloStrand::Reverse, SoloFeature::Gene) {
+        match assign_gene_se(&[tr], &ann, &model, SoloStrand::Reverse, SoloFeature::Gene) {
             GeneAssignment::Gene(g) => assert_eq!(ann.gene_ids[g as usize], "G1"),
             other => panic!("expected G1 under Reverse, got {other:?}"),
         }
@@ -432,9 +747,16 @@ mod tests {
     #[test]
     fn no_overlap_is_no_feature() {
         let ann = annotation();
+        let model = model_of(&annotation_exons(), &ann);
         let tr = read_at(500, 600, false);
         assert_eq!(
-            assign_gene_se(&[tr], &ann, SoloStrand::Unstranded, SoloFeature::Gene),
+            assign_gene_se(
+                &[tr],
+                &ann,
+                &model,
+                SoloStrand::Unstranded,
+                SoloFeature::Gene
+            ),
             GeneAssignment::NoFeature
         );
     }
@@ -442,10 +764,17 @@ mod tests {
     #[test]
     fn multilocus_same_gene_is_unique() {
         let ann = annotation();
+        let model = model_of(&annotation_exons(), &ann);
         // Two loci both inside G1 → still gene-unique.
         let a = read_at(110, 150, false);
         let b = read_at(150, 190, false);
-        match assign_gene_se(&[a, b], &ann, SoloStrand::Forward, SoloFeature::Gene) {
+        match assign_gene_se(
+            &[a, b],
+            &ann,
+            &model,
+            SoloStrand::Forward,
+            SoloFeature::Gene,
+        ) {
             GeneAssignment::Gene(g) => assert_eq!(ann.gene_ids[g as usize], "G1"),
             other => panic!("expected G1, got {other:?}"),
         }
@@ -454,13 +783,270 @@ mod tests {
     #[test]
     fn two_genes_unstranded_is_ambiguous() {
         let ann = annotation();
+        let model = model_of(&annotation_exons(), &ann);
         // One locus in G1 (+), one in G2 (-); unstranded sees both.
         let a = read_at(120, 180, false);
         let b = read_at(320, 380, true);
         assert_eq!(
-            assign_gene_se(&[a, b], &ann, SoloStrand::Unstranded, SoloFeature::Gene),
+            assign_gene_se(
+                &[a, b],
+                &ann,
+                &model,
+                SoloStrand::Unstranded,
+                SoloFeature::Gene
+            ),
             GeneAssignment::Ambiguous
         );
+    }
+
+    /// A spliced read: two blocks joined by an `N` (no CIGAR attached, so the
+    /// genome gap is read as a junction).
+    fn spliced_read(a: (u64, u64), b: (u64, u64)) -> Transcript {
+        let mut t = read_at(a.0, b.1, false);
+        let la = (a.1 - a.0) as usize;
+        t.exons = vec![
+            Exon {
+                genome_start: a.0,
+                genome_end: a.1,
+                read_start: 0,
+                read_end: la,
+                i_frag: 0,
+            },
+            Exon {
+                genome_start: b.0,
+                genome_end: b.1,
+                read_start: la,
+                read_end: la + (b.1 - b.0) as usize,
+                i_frag: 0,
+            },
+        ];
+        t.n_junction = 1;
+        t
+    }
+
+    /// STAR's `Gene` feature counts an alignment only if it is concordant with
+    /// one of the gene's transcripts (`alignToTranscript`): a junction must be
+    /// one of its introns, and no block may run into an intron. Being inside
+    /// the gene's exons is not enough.
+    #[test]
+    fn gene_needs_a_concordant_transcript() {
+        // G3 (+): exons [500,600) and [800,900).
+        let g = genome();
+        let exons = vec![gtf_exon(501, 600, '+', "G3"), gtf_exon(801, 900, '+', "G3")];
+        let ann = GeneAnnotation::from_gtf_exons(&exons, &g);
+        let model = model_of(&exons, &ann);
+        let gene = |t: Transcript| {
+            assign_gene_se(&[t], &ann, &model, SoloStrand::Forward, SoloFeature::Gene)
+        };
+        // The annotated junction 600 -> 800.
+        assert_eq!(
+            gene(spliced_read((550, 600), (800, 850))),
+            GeneAssignment::Gene(0)
+        );
+        // A junction 580 -> 820: both blocks are exonic, but it is not the
+        // transcript's intron.
+        assert_eq!(
+            gene(spliced_read((550, 580), (820, 850))),
+            GeneAssignment::NoFeature
+        );
+        // An unspliced block running from the exon into the intron.
+        assert_eq!(gene(read_at(590, 610, false)), GeneAssignment::NoFeature);
+        // Wholly in one exon.
+        assert_eq!(gene(read_at(820, 880, false)), GeneAssignment::Gene(0));
+    }
+
+    /// `fSet` collects the genes of all alignments, `fAlign` each alignment's,
+    /// which is what GX/GN are written from.
+    #[test]
+    fn classify_align_keeps_per_alignment_genes() {
+        let ann = annotation();
+        let model = model_of(&annotation_exons(), &ann);
+        let sets = classify_align(
+            &[read_at(120, 180, false), read_at(600, 650, false)],
+            &model,
+            SoloStrand::Forward,
+        );
+        assert_eq!(sets.genes, vec![0]);
+        assert_eq!(sets.per_align, vec![vec![0], vec![]]);
+    }
+
+    /// A mate pair is one alignment (`pair_alignment`): concordance asks one
+    /// transcript to hold both mates, a deletion inside a mate is not taken
+    /// for a junction, and the pair's strand is mate 1's.
+    #[test]
+    fn classify_align_takes_a_mate_pair_as_one_alignment() {
+        use noodles::sam::alignment::record::cigar::{Op, op::Kind};
+        let ann = annotation();
+        let model = model_of(&annotation_exons(), &ann);
+        let deleted = |a: (u64, u64), b: (u64, u64), is_reverse: bool| {
+            let mut t = read_at(a.0, b.1, is_reverse);
+            let la = (a.1 - a.0) as usize;
+            t.exons = vec![
+                Exon {
+                    genome_start: a.0,
+                    genome_end: a.1,
+                    read_start: 0,
+                    read_end: la,
+                    i_frag: 0,
+                },
+                Exon {
+                    genome_start: b.0,
+                    genome_end: b.1,
+                    read_start: la,
+                    read_end: la + (b.1 - b.0) as usize,
+                    i_frag: 0,
+                },
+            ];
+            t.cigar = vec![
+                Op::new(Kind::Match, la),
+                Op::new(Kind::Deletion, (b.0 - a.1) as usize),
+                Op::new(Kind::Match, (b.1 - b.0) as usize),
+            ];
+            t
+        };
+        let cigar_of = |t: &mut Transcript| {
+            t.cigar = vec![Op::new(
+                Kind::Match,
+                (t.genome_end - t.genome_start) as usize,
+            )];
+        };
+        // Forward pair inside G1's exon, mate 2 with a 1-base deletion.
+        let mut m1 = read_at(120, 150, false);
+        cigar_of(&mut m1);
+        let m2 = deleted((155, 170), (171, 190), true);
+        let pair = crate::solo::pair_alignment(&m1, &m2);
+        assert_eq!(
+            pair.exons.iter().map(|e| e.i_frag).collect::<Vec<_>>(),
+            [0, 1, 1]
+        );
+        let sets = classify_align(std::slice::from_ref(&pair), &model, SoloStrand::Forward);
+        assert_eq!(sets.per_align, vec![vec![0]]);
+
+        // Reverse pair: mate 2 is the left mate and the pair is antisense to G1.
+        let mut r1 = read_at(160, 190, true);
+        cigar_of(&mut r1);
+        let mut r2 = read_at(110, 140, false);
+        cigar_of(&mut r2);
+        let pair = crate::solo::pair_alignment(&r1, &r2);
+        assert_eq!(pair.exons[0].genome_start, 110, "left mate first");
+        assert!(pair.is_reverse);
+        let fwd = classify_align(std::slice::from_ref(&pair), &model, SoloStrand::Forward);
+        assert_eq!(fwd.genes, Vec::<u32>::new());
+        let rev = classify_align(std::slice::from_ref(&pair), &model, SoloStrand::Reverse);
+        assert_eq!(rev.genes, vec![0]);
+
+        // One mate past the transcript's end: not concordant.
+        let mut o2 = read_at(190, 230, true);
+        cigar_of(&mut o2);
+        let pair = crate::solo::pair_alignment(&m1, &o2);
+        let sets = classify_align(std::slice::from_ref(&pair), &model, SoloStrand::Forward);
+        assert_eq!(sets.per_align, vec![Vec::<u32>::new()]);
+    }
+
+    /// Velocyto's per-read transcript types: only transcripts on the strand
+    /// `--soloStrand` keeps, each with STAR's type bits.
+    #[test]
+    fn velocyto_types_follow_the_strand_and_the_exons() {
+        use crate::quant::splice_status::AlignVsTranscript as A;
+        let ann = annotation();
+        let model = model_of(&annotation_exons(), &ann);
+        // G1 (+) is a single exon [100, 200): a read inside it is concordant.
+        let sense = read_at(120, 180, false);
+        let types = velocyto_transcript_types(&sense, &model, SoloStrand::Forward);
+        assert_eq!(types.len(), 1);
+        assert_eq!(types[0].1, A::Concordant.type_bits());
+        // The same read on the other strand: kept only when unstranded.
+        let anti = read_at(120, 180, true);
+        assert_eq!(
+            velocyto_transcript_types(&anti, &model, SoloStrand::Forward),
+            []
+        );
+        assert_eq!(
+            velocyto_transcript_types(&anti, &model, SoloStrand::Unstranded).len(),
+            1
+        );
+        // Outside every transcript: nothing.
+        let far = read_at(600, 650, false);
+        assert_eq!(
+            velocyto_transcript_types(&far, &model, SoloStrand::Unstranded),
+            []
+        );
+    }
+
+    /// A spliced alignment leaves out a transcript only if one of its blocks
+    /// runs into that transcript's intron: STAR does not ask its junctions to
+    /// be the transcript's (`Transcriptome_classifyAlign.cpp:103-158`). A mate
+    /// pair's gap is not a junction.
+    #[test]
+    fn velocyto_types_drop_transcripts_whose_intron_a_spliced_block_enters() {
+        use crate::quant::splice_status::AlignVsTranscript as A;
+        // G3 (+): T1 spliced, exons [500,600) and [800,900); T2 retains the
+        // intron, [500,900).
+        let g = genome();
+        let mut retained = gtf_exon(501, 900, '+', "G3");
+        retained
+            .attributes
+            .insert("transcript_id".to_string(), "G3_t2".to_string());
+        let exons = vec![
+            gtf_exon(501, 600, '+', "G3"),
+            gtf_exon(801, 900, '+', "G3"),
+            retained,
+        ];
+        let ann = GeneAnnotation::from_gtf_exons(&exons, &g);
+        let model = model_of(&exons, &ann);
+        let bits = |t: &Transcript| {
+            let mut b: Vec<u8> = velocyto_transcript_types(t, &model, SoloStrand::Forward)
+                .into_iter()
+                .map(|(_, ty)| ty)
+                .collect();
+            b.sort_unstable();
+            b
+        };
+        let exon = A::Concordant.type_bits();
+        let intron = A::Intron.type_bits();
+        // T1's junction, and one neither transcript has: both blocks are
+        // exonic in both transcripts, so both are kept.
+        assert_eq!(bits(&spliced_read((550, 600), (800, 850))), [exon, exon]);
+        assert_eq!(bits(&spliced_read((550, 580), (820, 850))), [exon, exon]);
+        // A spliced read whose first block runs into T1's intron: T1 is out.
+        assert_eq!(bits(&spliced_read((550, 620), (820, 850))), [exon]);
+        // Unspliced, the same block spans T1's exon and intron.
+        let span = A::ExonIntronSpan.type_bits();
+        let mut both = vec![exon, span];
+        both.sort_unstable();
+        assert_eq!(bits(&read_at(550, 620, false)), both);
+        // In the intron: intronic in T1, exonic in T2.
+        let mut both = vec![exon, intron];
+        both.sort_unstable();
+        assert_eq!(bits(&read_at(650, 700, false)), both);
+        // A pair with a mate in each exon: the mates' gap is no junction, so
+        // T2 keeps it, and both transcripts hold it.
+        use noodles::sam::alignment::record::cigar::{Op, op::Kind};
+        let mate = |start: u64, end: u64, is_reverse: bool| {
+            let mut t = read_at(start, end, is_reverse);
+            t.cigar = vec![Op::new(Kind::Match, (end - start) as usize)];
+            t
+        };
+        let pair = crate::solo::pair_alignment(&mate(550, 590, false), &mate(810, 850, true));
+        assert_eq!(bits(&pair), [exon, exon]);
+    }
+
+    /// `GeneFull` gene sets: per alignment, the sense genes whose body it
+    /// overlaps.
+    #[test]
+    fn gene_full_sets_are_per_alignment() {
+        let ann = annotation();
+        let sets = gene_full_sets(
+            &[
+                read_at(120, 180, false),
+                read_at(120, 180, true),
+                read_at(600, 650, false),
+            ],
+            &ann,
+            SoloStrand::Forward,
+        );
+        assert_eq!(sets.genes, vec![0]);
+        assert_eq!(sets.per_align, vec![vec![0], vec![], vec![]]);
     }
 
     #[test]
@@ -470,11 +1056,13 @@ mod tests {
         let g = genome();
         let exons = vec![gtf_exon(501, 600, '+', "G3"), gtf_exon(801, 900, '+', "G3")];
         let ann = GeneAnnotation::from_gtf_exons(&exons, &g);
+        let model = model_of(&exons, &ann);
         // A read entirely inside the intron overlaps no exon...
         assert_eq!(
             assign_gene_se(
                 &[read_at(650, 700, false)],
                 &ann,
+                &model,
                 SoloStrand::Forward,
                 SoloFeature::Gene
             ),
@@ -484,6 +1072,7 @@ mod tests {
         match assign_gene_se(
             &[read_at(650, 700, false)],
             &ann,
+            &model,
             SoloStrand::Forward,
             SoloFeature::GeneFull,
         ) {
@@ -492,16 +1081,23 @@ mod tests {
         }
     }
 
+    /// `gx`/`gn` are per alignment, so two alignments of one read report their
+    /// own genes; `sF` reports the read-level overlap type and gene count, and
+    /// falls back to `(-1, -1)` on an alignment with no gene of its own.
+    /// A read inside an intron is intronic-sense, and carries the gene only on
+    /// the `GeneFull` basis.
     #[test]
     fn classify_read_regions_and_antisense() {
         // Ga (+): exons [100,200) and [400,500) → body [100,500), intron [200,400).
         let g = genome();
         let exons = vec![gtf_exon(101, 200, '+', "Ga"), gtf_exon(401, 500, '+', "Ga")];
         let ann = GeneAnnotation::from_gtf_exons(&exons, &g);
+        let model = model_of(&exons, &ann);
         let cls = |start, end, rev| {
             classify_read(
                 &[read_at(start, end, rev)],
                 &ann,
+                &model,
                 SoloStrand::Forward,
                 true,
                 true,
@@ -533,6 +1129,7 @@ mod tests {
             classify_read(
                 &[read_at(120, 180, false)],
                 &ann,
+                &model,
                 SoloStrand::Forward,
                 true,
                 false,

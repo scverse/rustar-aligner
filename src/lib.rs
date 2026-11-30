@@ -29,6 +29,7 @@ pub mod bam_dedup;
 pub mod chimeric;
 pub mod clip;
 pub mod cpu;
+pub mod degnorm;
 pub mod genome;
 pub mod index;
 pub mod io;
@@ -75,6 +76,11 @@ pub fn run(params: &Parameters) -> anyhow::Result<()> {
     let _ = rayon::ThreadPoolBuilder::new()
         .num_threads(params.run_thread_n.into())
         .build_global();
+
+    // rustar-aligner extension: the DegNorm merge of per-sample coverage files.
+    if !params.deg_norm_coverage_files.is_empty() {
+        return degnorm::run(params);
+    }
 
     match params.run_mode() {
         RunMode::GenomeGenerate => genome_generate(params),
@@ -185,6 +191,24 @@ trait AlignmentWriter: Send {
     fn finish(&mut self) -> Result<(), error::Error> {
         Ok(())
     }
+    /// [`finish`](Self::finish), passing each record through `finalize` as it
+    /// is written.
+    ///
+    /// Only the coordinate-sorted writers hold records until `finish`:
+    /// STARsolo's `CB`/`UB` tags are filled this way, after the counting pass,
+    /// which is exactly why STAR restricts them to sorted BAM output. The
+    /// streaming writers have already written everything and ignore it.
+    fn finish_with(
+        &mut self,
+        _finalize: &mut dyn FnMut(&mut noodles::sam::alignment::record_buf::RecordBuf),
+    ) -> Result<(), error::Error> {
+        self.finish()
+    }
+    /// True for the coordinate-sorted writers, which hold records until
+    /// [`finish_with`](Self::finish_with).
+    fn holds_records(&self) -> bool {
+        false
+    }
 }
 
 /// Drops quality strings on the way to the real writer (`--outSAMmode NoQS`).
@@ -210,6 +234,13 @@ impl AlignmentWriter for NoQsWriter {
     fn finish(&mut self) -> Result<(), error::Error> {
         self.0.finish()
     }
+
+    fn finish_with(
+        &mut self,
+        finalize: &mut dyn FnMut(&mut noodles::sam::alignment::record_buf::RecordBuf),
+    ) -> Result<(), error::Error> {
+        self.0.finish_with(finalize)
+    }
 }
 
 /// Feeds the same records to several writers (`--outSAMtype BAM Unsorted
@@ -221,8 +252,17 @@ impl AlignmentWriter for TeeWriter {
         &mut self,
         batch: &[noodles::sam::alignment::record_buf::RecordBuf],
     ) -> Result<(), error::Error> {
+        // The STARsolo read index rides on the records only for the sorted
+        // writer's `CB`/`UB` pass; a streaming writer gets them without it.
+        let mut stripped: Option<Option<Vec<_>>> = None;
         for w in &mut self.0 {
-            w.write_batch(batch)?;
+            if w.holds_records() {
+                w.write_batch(batch)?;
+            } else {
+                let plain =
+                    stripped.get_or_insert_with(|| crate::io::sam::without_solo_read_index(batch));
+                w.write_batch(plain.as_deref().unwrap_or(batch))?;
+            }
         }
         Ok(())
     }
@@ -230,6 +270,16 @@ impl AlignmentWriter for TeeWriter {
     fn finish(&mut self) -> Result<(), error::Error> {
         for w in &mut self.0 {
             w.finish()?;
+        }
+        Ok(())
+    }
+
+    fn finish_with(
+        &mut self,
+        finalize: &mut dyn FnMut(&mut noodles::sam::alignment::record_buf::RecordBuf),
+    ) -> Result<(), error::Error> {
+        for w in &mut self.0 {
+            w.finish_with(finalize)?;
         }
         Ok(())
     }
@@ -278,6 +328,15 @@ impl AlignmentWriter for crate::io::bam::SortedBamWriter {
     fn finish(&mut self) -> Result<(), error::Error> {
         self.finish()
     }
+    fn finish_with(
+        &mut self,
+        finalize: &mut dyn FnMut(&mut noodles::sam::alignment::record_buf::RecordBuf),
+    ) -> Result<(), error::Error> {
+        self.finish_with(finalize)
+    }
+    fn holds_records(&self) -> bool {
+        true
+    }
 }
 
 impl AlignmentWriter for crate::io::sam::SamStdoutWriter {
@@ -310,6 +369,15 @@ impl AlignmentWriter for crate::io::bam::SortedBamStdoutWriter {
     }
     fn finish(&mut self) -> Result<(), error::Error> {
         self.finish()
+    }
+    fn finish_with(
+        &mut self,
+        finalize: &mut dyn FnMut(&mut noodles::sam::alignment::record_buf::RecordBuf),
+    ) -> Result<(), error::Error> {
+        self.finish_with(finalize)
+    }
+    fn holds_records(&self) -> bool {
+        true
     }
 }
 
@@ -351,41 +419,102 @@ fn align_reads(params: &Parameters) -> anyhow::Result<()> {
     let mut params = params.clone();
     params.redefine_window_params(index.genome.n_genome);
 
-    // Build gene-count context if --quantMode GeneCounts was requested.
-    // Gene model: --sjdbGTFfile if given, else the index's annotation tables.
-    let quant_ctx: Option<std::sync::Arc<crate::quant::QuantContext>> =
-        if params.quant_gene_counts() {
-            let ctx = crate::quant::QuantContext::build(
-                &params,
-                &index.genome,
-                index.transcriptome.as_ref(),
-            )?;
-            Some(std::sync::Arc::new(ctx))
-        } else {
-            None
-        };
-
     // Use the transcriptome index loaded alongside the genome (populated
     // from transcriptInfo.tab / exonInfo.tab / geneInfo.tab at load time
     // — see GenomeIndex::load). Only wire it through to the pipeline when
-    // `--quantMode TranscriptomeSAM` is requested.
-    let tr_idx: Option<std::sync::Arc<crate::quant::transcriptome::TranscriptomeIndex>> =
-        if params.quant_transcriptome_sam() {
+    // `--quantMode TranscriptomeSAM`, `--quantGeneSplicing Yes` or
+    // `--outSAMsplicingStatus Yes` is requested.
+    let tr_idx_all: Option<std::sync::Arc<crate::quant::transcriptome::TranscriptomeIndex>> =
+        if params.quant_transcriptome_sam()
+            || params.quant_gene_splicing()
+            || params.out_sam_splicing_status()
+        {
             let tr = index.transcriptome.as_ref().ok_or_else(|| {
                 anyhow::anyhow!(
-                    "--quantMode TranscriptomeSAM requires a GTF-aware index; \
+                    "--quantMode TranscriptomeSAM, --quantGeneSplicing and --outSAMsplicingStatus \
+                     require a GTF-aware index; \
                      re-run genomeGenerate with --sjdbGTFfile or pass --sjdbGTFfile \
                      at alignReads so transcriptInfo.tab can be (re)built"
                 )
             })?;
             info!(
-                "quantMode TranscriptomeSAM: using {} transcripts from genome index",
+                "TranscriptomeSAM / GeneSplicing / sp tag: using {} transcripts from genome index",
                 tr.n_transcripts()
             );
             Some(std::sync::Arc::new(tr.clone()))
         } else {
             None
         };
+    let tr_idx = tr_idx_all
+        .as_ref()
+        .filter(|_| params.quant_transcriptome_sam())
+        .map(std::sync::Arc::clone);
+
+    // --quantTranscriptomeUnspliced: append one `<gene_id>-I` target per gene
+    // to the TranscriptomeSAM index (the GeneSplicing classifier keeps using
+    // the annotated transcripts only), and describe every target.
+    let tr_idx = match tr_idx {
+        Some(tr)
+            if params.quant_transcriptome_unspliced
+                != crate::quant::transcriptome::QuantTranscriptomeUnspliced::None =>
+        {
+            let flank = u64::try_from(params.quant_transcriptome_unspliced_flank)
+                .unwrap_or(u64::from(index.sjdb_overhang));
+            let ext = tr.with_unspliced_targets(params.quant_transcriptome_unspliced, flank);
+            info!(
+                "quantTranscriptomeUnspliced {:?}: {} unspliced targets (flank {flank})",
+                params.quant_transcriptome_unspliced,
+                ext.n_transcripts() - tr.n_transcripts()
+            );
+            let path = params.output_path("Aligned.toTranscriptome.targets.tsv");
+            ext.write_targets_tsv(&path)?;
+            info!("Wrote {}", path.display());
+            if params.quant_transcriptome_unspliced_fasta == "Yes" {
+                let path = params.output_path("Aligned.toTranscriptome.unspliced.fa");
+                ext.write_unspliced_fasta(&path, &index.genome)?;
+                info!("Wrote {}", path.display());
+            }
+            Some(std::sync::Arc::new(ext))
+        }
+        other => other,
+    };
+
+    // Build the per-read quantification context if --quantMode GeneCounts
+    // and/or --quantGeneCoverage / --quantGeneSplicing / --outSAMsplicingStatus
+    // was requested.
+    let quant_ctx: Option<std::sync::Arc<crate::quant::QuantContext>> = if params
+        .quant_gene_counts()
+        || params.quant_gene_coverage()
+        || params.quant_gene_splicing()
+        || params.out_sam_splicing_status()
+    {
+        // GeneCounts' gene model: --sjdbGTFfile if given, else the index's
+        // annotation tables.
+        let gene = if params.quant_gene_counts() || params.quant_gene_coverage() {
+            Some(crate::quant::GeneQuant::build(
+                &params,
+                &index.genome,
+                index.transcriptome.as_ref(),
+            )?)
+        } else {
+            None
+        };
+        let splicing = tr_idx_all
+            .as_ref()
+            .filter(|_| params.quant_gene_splicing())
+            .map(|tr| crate::quant::SplicingQuant::new(std::sync::Arc::clone(tr)));
+        let splice_tag = tr_idx_all
+            .as_ref()
+            .filter(|_| params.out_sam_splicing_status())
+            .map(std::sync::Arc::clone);
+        Some(std::sync::Arc::new(crate::quant::QuantContext {
+            gene,
+            splicing,
+            splice_tag,
+        }))
+    } else {
+        None
+    };
 
     // SmartSeq has no barcodes/UMIs — a dedicated manifest-driven path.
     if params.solo_type == params::SoloType::SmartSeq {
@@ -471,11 +600,12 @@ fn align_reads(params: &Parameters) -> anyhow::Result<()> {
     crate::io::log::write_log_progress_out(&log_progress_path, &stats, time_start, time_finish)?;
     info!("Wrote {}", log_progress_path.display());
 
-    // Write ReadsPerGene.out.tab if quantMode GeneCounts was requested.
+    // Write ReadsPerGene.out.tab, GeneCoverage.out.bin and
+    // ReadsPerGeneSplicing.* as requested.
     if let Some(ref ctx) = quant_ctx {
-        let quant_path = params.output_path("ReadsPerGene.out.tab");
-        ctx.counts.write_output(&quant_path, &ctx.gene_ann)?;
-        info!("Wrote {}", quant_path.display());
+        for path in ctx.write_outputs(|name| params.output_path(name))? {
+            info!("Wrote {}", path.display());
+        }
     }
 
     info!("Alignment complete!");
@@ -492,18 +622,15 @@ fn write_solo_output(
     sj_stats: &std::sync::Arc<crate::junction::SpliceJunctionStats>,
     index: &std::sync::Arc<crate::index::GenomeIndex>,
 ) -> anyhow::Result<()> {
-    use std::sync::atomic::Ordering;
-    let s = &sctx.stats;
+    let barcode_counts = sctx.stats.values();
     info!(
-        "STARsolo barcode stats: exact={} 1MM={} multiMM={} noMatch={} N-in-CB={} multReject={} N-in-UMI={} UMIhomopolymer={}",
-        s.yes_exact.load(Ordering::Relaxed),
-        s.yes_one_mm.load(Ordering::Relaxed),
-        s.yes_mult_mm.load(Ordering::Relaxed),
-        s.no_match.load(Ordering::Relaxed),
-        s.n_in_cb.load(Ordering::Relaxed),
-        s.mult_rejected.load(Ordering::Relaxed),
-        s.n_in_umi.load(Ordering::Relaxed),
-        s.umi_homopolymer.load(Ordering::Relaxed),
+        "STARsolo barcode stats: {}",
+        crate::solo::BarcodeStats::NAMES
+            .iter()
+            .zip(barcode_counts)
+            .map(|(n, v)| format!("{n}={v}"))
+            .collect::<Vec<_>>()
+            .join(" ")
     );
     for (feature, recorder) in sctx.features.iter().zip(&sctx.recorders) {
         info!(
@@ -513,6 +640,8 @@ fn write_solo_output(
             recorder.n_multi_records(),
         );
     }
+    // STAR writes it before any feature (`Solo.cpp:53-64`), whatever the format.
+    crate::solo::write_barcode_stats(sctx, params)?;
     // Validated in `Parameters::validate`, so an unknown/unavailable format
     // never reaches here.
     match crate::solo::OutputFormat::parse(&params.solo_output_format) {
@@ -566,6 +695,14 @@ fn run_smartseq(
     let gene_ann =
         crate::quant::resolve_gene_annotation(params, &index.genome, index.transcriptome.as_ref())?;
     info!("STARsolo SmartSeq: {} genes", gene_ann.n_genes());
+    let gene_model = crate::solo::GeneModel::new(
+        index.transcriptome.clone().ok_or_else(|| {
+            anyhow::anyhow!(
+                "STARsolo needs transcript models: the index's transcriptInfo.tab or --sjdbGTFfile"
+            )
+        })?,
+        &gene_ann,
+    );
     let strand: SoloStrand = params.solo_strand.parse().unwrap_or_default();
     let max_multimaps = params.out_filter_multimap_nmax as usize;
 
@@ -575,8 +712,16 @@ fn run_smartseq(
 
     // Assign a (possibly multi-locus) read/fragment to a gene and count it.
     let assign_count = |ci: usize, transcripts: &[crate::align::transcript::Transcript]| {
-        if let GeneAssignment::Gene(g) =
-            classify_read(transcripts, &gene_ann, strand, true, false, false).gene
+        if let GeneAssignment::Gene(g) = classify_read(
+            transcripts,
+            &gene_ann,
+            &gene_model,
+            strand,
+            true,
+            false,
+            false,
+        )
+        .gene
         {
             counts.add(ci, g);
         }
@@ -709,6 +854,61 @@ fn run_smartseq(
     );
     stats.print_summary();
     Ok(stats)
+}
+
+/// Give records of a read from file `file_index` that file's read group
+/// (`--outSAMattrRGline` with one entry per `--readFilesIn` file; STAR's
+/// `outSAMattrRG.at(readFilesIndex)`, `ReadAlign_alignBAM.cpp:332-333`). The
+/// writers stamp the first RG ID, so only files after the first need the tag
+/// replaced, in place.
+fn apply_rg_per_file(
+    records: &mut [noodles::sam::alignment::record_buf::RecordBuf],
+    rg_ids: &[String],
+    file_index: u32,
+) {
+    use noodles::sam::alignment::record::data::field::Tag;
+    use noodles::sam::alignment::record_buf::data::field::Value;
+    let Some(id) = rg_ids.get(file_index as usize).filter(|_| file_index > 0) else {
+        return;
+    };
+    for rec in records {
+        if rec.data().get(&Tag::READ_GROUP).is_some() {
+            rec.data_mut()
+                .insert(Tag::READ_GROUP, Value::String(id.as_str().into()));
+        }
+    }
+}
+
+/// [`apply_rg_per_file`] over a batch's genomic and transcriptome records;
+/// `file_index(i)` is the file of the batch's `i`-th read.
+fn apply_rg_per_file_batch(
+    params: &Parameters,
+    out: &mut BatchOut<AlignmentBatchResults>,
+    file_index: impl Fn(usize) -> u32,
+) {
+    if params.read_files_n() <= 1 {
+        return;
+    }
+    let rg_ids = params.rg_id_per_file();
+    if rg_ids.is_empty() {
+        return;
+    }
+    for (i, res) in out.iter_mut().enumerate() {
+        if let Ok(o) = res {
+            let fi = file_index(i);
+            apply_rg_per_file(&mut o.sam_records.records, &rg_ids, fi);
+            apply_rg_per_file(&mut o.transcriptome_records.records, &rg_ids, fi);
+        }
+    }
+}
+
+/// Comma-joined display of a mate's read files, for log messages.
+fn join_paths(paths: &[std::path::PathBuf]) -> String {
+    paths
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// Run single-pass alignment (original logic)
@@ -865,14 +1065,14 @@ fn run_single_pass(
     // The dedicated solo loop reads the barcode read in lockstep, quantifies
     // per cell, and otherwise emits the cDNA alignments like the SE path.
     if let Some(sctx) = solo_ctx {
-        // `--soloBarcodeMate 1` (5' 10x): barcode on mate 1, both mates aligned as
-        // a pair. Otherwise the standard SE-solo path (barcode on a separate read).
-        if params.solo_barcode_on_mate1() {
+        // Paired-end cDNA: either `--soloBarcodeMate 1` (5' 10x, barcode on mate
+        // 1) or a third `--readFilesIn` barcode file. Otherwise the single-end
+        // solo path (one cDNA read + a barcode read).
+        if params.solo_paired_cdna() {
             align_reads_solo_pe(params, index, writer.as_mut(), &stats, &sj_stats, sctx)?;
         } else {
             align_reads_solo(params, index, writer.as_mut(), &stats, &sj_stats, sctx)?;
         }
-        writer.finish()?;
         if let Some(ref mut w) = tr_writer {
             w.finish()?;
         }
@@ -883,7 +1083,27 @@ fn run_single_pass(
         }
         // Per-cell count matrices (raw + filtered), Summary.csv, and the SJ
         // feature matrix — written here where sj_stats is available.
-        write_solo_output(sctx, params, &stats, &sj_stats, index)?;
+        //
+        // With `CB`/`UB` requested this has to precede the alignment output:
+        // both tags come out of the readInfo that UMI collapsing fills, which is
+        // why STAR only offers them for the (post-counting) sorted BAM.
+        sctx.reserve_read_info(stats.total_reads() as usize);
+        // `CB_samTagOut` produces no Solo.out matrices at all (`Solo.cpp:13`).
+        if params.solo_type != params::SoloType::CbSamTagOut {
+            write_solo_output(sctx, params, &stats, &sj_stats, index)?;
+        } else {
+            // STAR still writes Barcodes.stats (`Solo::processAndOutput`).
+            crate::solo::write_barcode_stats(sctx, params)?;
+        }
+        if let Some(info) = sctx.tag_read_info() {
+            let info = info.lock().unwrap();
+            let umi_len = params.solo_umi_len as usize;
+            writer.finish_with(&mut |record| {
+                crate::io::sam::apply_solo_read_info(record, &info, &sctx.whitelist, umi_len);
+            })?;
+        } else {
+            writer.finish()?;
+        }
         stats.print_summary();
         return Ok(stats);
     }
@@ -1352,7 +1572,14 @@ fn build_transcriptome_records_se(
     for aln in ordered {
         let bases: &[u8] = if aln.is_reverse { &rc } else { read_seq };
         projected_all.extend(filter_and_project(
-            aln, bases, genome, tr_idx, lread, mode, params,
+            aln,
+            bases,
+            genome,
+            tr_idx,
+            lread,
+            mode,
+            params,
+            aln.n_junction > 0,
         ));
     }
 
@@ -1432,8 +1659,9 @@ where
         let m2 = &pair.mate2_transcript;
         let m1_bases: &[u8] = if m1.is_reverse { &m1_rc } else { m1_seq };
         let m2_bases: &[u8] = if m2.is_reverse { &m2_rc } else { m2_seq };
+        let spliced = m1.n_junction + m2.n_junction > 0;
         all_projected.extend(filter_and_project_pair(
-            m1, m2, m1_bases, m2_bases, genome, tr_idx, lread1, lread2, mode, params,
+            m1, m2, m1_bases, m2_bases, genome, tr_idx, lread1, lread2, mode, params, spliced,
         ));
     }
 
@@ -1664,11 +1892,11 @@ fn align_reads_single_end<W: AlignmentWriter + ?Sized>(
     let quant = quant_ctx.map(Arc::clone);
     let tr = tr_idx.map(Arc::clone);
 
-    let read_file = &params.read_files_in[0];
-    info!("Reading single-end from {}", read_file.display());
+    let read_files = params.mate_files(0);
+    info!("Reading single-end from {}", join_paths(read_files));
 
-    let reader =
-        FastqReader::open(read_file, params.read_files_command.as_deref())?.with_params(params);
+    let reader = FastqReader::open_files(read_files, params.read_files_command.as_deref())?
+        .with_params(params);
 
     // Create chimeric output writer if enabled
     let chimeric_writer = if params.chim_segment_min > 0 && params.chim_out_junctions() {
@@ -1763,7 +1991,15 @@ fn align_reads_single_end<W: AlignmentWriter + ?Sized>(
             // Adapter-aware clip params (fixed 5'/3' Nbases + 3' adapter Hamming
             // scan); built once per batch, applied per read via clip_mate.
             let clip_params = crate::clip::clip_params_from(params, 0);
-            batch
+            // --clipAdapterType CellRanger4: the 5' TSO clip of every read in
+            // one pass, as STAR's `ClipMate::clipChunk` does per read chunk.
+            let cr4_tso: Vec<usize> = if params.clip_adapter_type == "CellRanger4" {
+                let seqs: Vec<&[u8]> = batch.iter().map(|r| r.sequence.as_slice()).collect();
+                crate::solo::tso_clip_lens_cr4_batch(&seqs)
+            } else {
+                Vec::new()
+            };
+            let mut out: BatchOut<AlignmentBatchResults> = batch
                 .par_iter()
                 .enumerate()
                 .map(|(read_idx, read)| {
@@ -1786,8 +2022,12 @@ fn align_reads_single_end<W: AlignmentWriter + ?Sized>(
                     let sj_stats = Arc::clone(&sj_stats);
                     let quant = quant.as_ref().map(Arc::clone);
 
-                    // Apply clipping: fixed Nbases + 3' adapter (clip_mate), then trim.
-                    let (clip5p, clip3p) = crate::clip::clip_mate(&read.sequence, &clip_params);
+                    // Apply clipping: fixed Nbases + 3' adapter (clip_mate), or
+                    // CellRanger4's TSO and poly-A (clip_mate_cr4), then trim.
+                    let (clip5p, clip3p) = match cr4_tso.get(read_idx) {
+                        Some(&tso) => crate::clip::clip_mate_cr4(&read.sequence, &clip_params, tso),
+                        None => crate::clip::clip_mate(&read.sequence, &clip_params),
+                    };
                     let (clipped_seq, clipped_qual) =
                         clip_read(&read.sequence, &read.quality, clip5p, clip3p);
 
@@ -1805,7 +2045,7 @@ fn align_reads_single_end<W: AlignmentWriter + ?Sized>(
                         stats.record_alignment(0, max_multimaps);
                         stats.record_unmapped_reason(crate::stats::UnmappedReason::Other);
                         if let Some(ref q) = quant {
-                            q.counts.count_se_read(&[], 0, &q.gene_ann);
+                            q.count_se_read(&[], 0);
                         }
                         if output_unmapped {
                             // Unmapped reads keep the full original read (STAR: clipped
@@ -1942,8 +2182,7 @@ fn align_reads_single_end<W: AlignmentWriter + ?Sized>(
 
                     // Gene-level quantification (lock-free atomic counts)
                     if let Some(ref q) = quant {
-                        q.counts
-                            .count_se_read(&transcripts, n_for_mapq, &q.gene_ann);
+                        q.count_se_read(&transcripts, n_for_mapq);
                     }
 
                     // Record junction statistics (per-read dedup, fix A)
@@ -2007,6 +2246,14 @@ fn align_reads_single_end<W: AlignmentWriter + ?Sized>(
                                     params.out_sam_attributes,
                                 )?;
                             }
+                            // --outSAMsplicingStatus Yes: splicing status tag.
+                            if let Some(tx) = quant.as_ref().and_then(|q| q.splice_tag.as_ref()) {
+                                crate::quant::splice_status::tag_records_se(
+                                    &mut records,
+                                    &transcripts,
+                                    tx,
+                                );
+                            }
                             for record in records {
                                 buffer.push(record);
                             }
@@ -2050,7 +2297,9 @@ fn align_reads_single_end<W: AlignmentWriter + ?Sized>(
                         signal_n_tr,
                     })
                 })
-                .collect()
+                .collect();
+            apply_rg_per_file_batch(params, &mut out, |i| batch[i].file_index);
+            out
         };
         Arc::new(process)
     };
@@ -2272,12 +2521,10 @@ fn align_reads_solo<W: AlignmentWriter + ?Sized>(
     use rayon::prelude::*;
     use std::sync::Arc;
 
-    let cdna_file = &params.read_files_in[0];
-    let barcode_file = &params.read_files_in[1];
     info!(
         "STARsolo: cDNA reads from {}, barcode reads from {}",
-        cdna_file.display(),
-        barcode_file.display()
+        join_paths(params.mate_files(0)),
+        join_paths(params.mate_files(1))
     );
     let reader = crate::solo::open_reader(params)?;
 
@@ -2294,11 +2541,24 @@ fn align_reads_solo<W: AlignmentWriter + ?Sized>(
     let clip5p = params.clip5p(0);
     let clip3p = params.clip3p(0);
     let cr4_clip = params.clip_adapter_type == "CellRanger4";
+    let cr4_params = crate::clip::clip_params_from(params, 0);
     let max_multimaps = params.out_filter_multimap_nmax as usize;
     // With `--outSAMtype None` (count-only) we skip building SAM records entirely
     // — a large saving for solo runs that only need the count matrix.
     let emit_sam = params.emits_alignments();
     let output_unmapped = emit_sam && params.out_sam_unmapped != params::OutSamUnmapped::None;
+    // STARsolo barcode tags requested for this run (BAM output only, as in STAR).
+    let solo_tags = if emit_sam {
+        params.solo_sam_tags()
+    } else {
+        crate::params::SamAttributes::empty()
+    };
+    // Read indices for STAR's readInfo (the CB/UB tags, Velocyto), and the
+    // private tag that carries them to the sorted BAM's CB/UB pass.
+    let track_read_info = solo_ctx.read_info_enabled();
+    let stamp_read_index = emit_sam && solo_ctx.tag_read_info().is_some();
+    // `--soloType CB_samTagOut`: barcodes become SAM tags, nothing is counted.
+    let tag_out_only = params.solo_type == params::SoloType::CbSamTagOut;
     // Shared, 'static parameters for the per-batch aligner tasks spawned below.
     let params_arc = Arc::new(params.clone());
 
@@ -2306,7 +2566,7 @@ fn align_reads_solo<W: AlignmentWriter + ?Sized>(
     struct SoloReadProduct {
         sam_records: BufferedSamRecords,
         per_feature: Vec<crate::solo::FeatureOutcome>,
-        sj: Vec<crate::solo::SjCountRecord>,
+        sj: crate::solo::SjRecords,
         velocyto: Option<crate::solo::VelocytoRecord>,
     }
 
@@ -2354,8 +2614,13 @@ fn align_reads_solo<W: AlignmentWriter + ?Sized>(
                     (0..n_feat).map(|_| Vec::new()).collect();
                 let mut feat_multi_gene: Vec<Vec<crate::solo::MultiGeneRecord>> =
                     (0..n_feat).map(|_| Vec::new()).collect();
-                let mut sj_batch: Vec<crate::solo::SjCountRecord> = Vec::new();
+                let mut sj_batch = crate::solo::SjRecords::default();
                 let mut velo_batch: Vec<crate::solo::VelocytoRecord> = Vec::new();
+                // STAR's no-feature records, per feature (readInfo is per feature).
+                let mut no_feature: Vec<Vec<SoloCountRecord>> =
+                    (0..n_feat).map(|_| Vec::new()).collect();
+                let mut no_feature_multi: Vec<Vec<SoloMultiRecord>> =
+                    (0..n_feat).map(|_| Vec::new()).collect();
                 for result in products {
                     let product = result?;
                     writer.write_batch(&product.sam_records.records)?;
@@ -2369,8 +2634,14 @@ fn align_reads_solo<W: AlignmentWriter + ?Sized>(
                         if let Some(mg) = fo.multi_gene {
                             feat_multi_gene[fi].push(mg);
                         }
+                        if let Some(r) = fo.no_feature {
+                            no_feature[fi].push(r);
+                        }
+                        if let Some(m) = fo.no_feature_multi {
+                            no_feature_multi[fi].push(m);
+                        }
                     }
-                    sj_batch.extend(product.sj);
+                    sj_batch.append(product.sj);
                     velo_batch.extend(product.velocyto);
                 }
                 for (fi, recorder) in solo.recorders.iter().enumerate() {
@@ -2382,12 +2653,23 @@ fn align_reads_solo<W: AlignmentWriter + ?Sized>(
                     if !mg.is_empty() {
                         recorder.multi_gene.lock().unwrap().extend(mg);
                     }
+                    let nf = std::mem::take(&mut no_feature[fi]);
+                    if !nf.is_empty() {
+                        recorder.no_feature.lock().unwrap().extend(nf);
+                    }
+                    let nfm = std::mem::take(&mut no_feature_multi[fi]);
+                    if !nfm.is_empty() {
+                        recorder.no_feature_multi.lock().unwrap().extend(nfm);
+                    }
                 }
                 if !sj_batch.is_empty() {
-                    solo.sj_records.lock().unwrap().extend(sj_batch);
+                    solo.sj_records.lock().unwrap().append(sj_batch);
                 }
                 if !velo_batch.is_empty() {
-                    solo.velocyto_records.lock().unwrap().extend(velo_batch);
+                    let mut store = solo.velocyto_records.lock().unwrap();
+                    for r in &velo_batch {
+                        store.push(r);
+                    }
                 }
                 Ok(true)
             };
@@ -2401,8 +2683,25 @@ fn align_reads_solo<W: AlignmentWriter + ?Sized>(
                 let params_arc = Arc::clone(&params_arc);
                 move |base: u64, batch: Vec<crate::solo::SoloRead>| -> BatchOut<SoloReadProduct> {
                     let params: &Parameters = &params_arc;
+                    let rg_ids: Vec<String> = if params.read_files_n() > 1 {
+                        params.rg_id_per_file()
+                    } else {
+                        Vec::new()
+                    };
                     let index = &index;
-                    batch
+                    // CellRanger4 5' TSO clip: resolved for the whole batch in one
+                    // SIMD pass (hyalite `Database::scan_all`), mirroring STAR's
+                    // `ClipMate::clipChunk`, which aligns the adapter against a
+                    // chunk of reads in a single Opal call. Bit-identical to the
+                    // per-read path, ~7x faster on AVX2.
+                    let cr4_tso: Vec<usize> = if cr4_clip {
+                        let seqs: Vec<&[u8]> =
+                            batch.iter().map(|s| s.cdna.sequence.as_slice()).collect();
+                        crate::solo::tso_clip_lens_cr4_batch(&seqs)
+                    } else {
+                        Vec::new()
+                    };
+                    let mut out: BatchOut<SoloReadProduct> = batch
                         .par_iter()
                         .enumerate()
                         .map(|(read_idx, sread)| {
@@ -2419,28 +2718,39 @@ fn align_reads_solo<W: AlignmentWriter + ?Sized>(
                                 } else {
                                     read.name.clone()
                                 };
-                            // CellRanger4 adapter clipping (TSO 5' + polyA 3') runs before
-                            // the fixed clip5p/clip3p Nbases trimming.
-                            let (cr_seq, cr_qual, cr4_5p, cr4_3p) = if cr4_clip {
-                                crate::solo::clip_adapter_cr4(&read.sequence, &read.quality)
+                            // Clip amounts against the original read; the clipped bases
+                            // are soft-clipped in the output (STARsolo convention).
+                            // CellRanger4 follows STAR's `ClipMate::clip` order: fixed
+                            // 5' bases, TSO, then fixed 3' bases and the poly-A tail.
+                            let (total_clip5p, total_clip3p) = if cr4_clip {
+                                crate::clip::clip_mate_cr4(
+                                    &read.sequence,
+                                    &cr4_params,
+                                    cr4_tso[read_idx],
+                                )
                             } else {
-                                (read.sequence.clone(), read.quality.clone(), 0, 0)
+                                (clip5p, clip3p)
                             };
-                            let (clipped_seq, clipped_qual) =
-                                clip_read(&cr_seq, &cr_qual, clip5p, clip3p);
-                            // Total clip against the ORIGINAL read = CR4 (TSO/polyA) + fixed
-                            // Nbases; used to soft-clip all trimmed bases (STARsolo convention).
-                            let total_clip5p = cr4_5p + clip5p;
-                            let total_clip3p = cr4_3p + clip3p;
+                            let (clipped_seq, clipped_qual) = clip_read(
+                                &read.sequence,
+                                &read.quality,
+                                total_clip5p,
+                                total_clip3p,
+                            );
                             let mut buffer = BufferedSamRecords::new(params.out_sam_attributes);
                             stats.record_read_bases(clipped_seq.len() as u64);
+                            solo.record_qualities(sread.barcode_q30, &[&clipped_qual]);
 
                             if clipped_seq.is_empty() {
                                 stats.record_alignment(0, max_multimaps);
                                 stats.record_unmapped_reason(crate::stats::UnmappedReason::Other);
                                 // No alignment → barcode still counts toward stats (unmapped → no gene).
-                                let outcome =
-                                    solo.process_read(&[], 0, sread.barcode.as_ref(), &[]);
+                                let outcome = solo.process_read(
+                                    &[],
+                                    0,
+                                    sread.barcode.as_ref().map_err(|m| *m),
+                                    &[],
+                                );
                                 return Ok(SoloReadProduct {
                                     sam_records: buffer,
                                     per_feature: outcome.per_feature,
@@ -2481,13 +2791,40 @@ fn align_reads_solo<W: AlignmentWriter + ?Sized>(
                                     Vec::new()
                                 };
 
-                            // Solo quantification (CB match + UMI check + gene assignment).
-                            let outcome = solo.process_read(
-                                &transcripts,
-                                transcripts.len(),
-                                sread.barcode.as_ref(),
-                                &junctions,
-                            );
+                            // Solo quantification (CB match + UMI check + gene
+                            // assignment). `CB_samTagOut` skips all of it: the
+                            // barcode is corrected for the CB tag and nothing is
+                            // counted.
+                            let (mut outcome, cb_corrected) = if tag_out_only {
+                                let mut outcome = crate::solo::SoloReadOutcome::default();
+                                let corrected = sread
+                                    .barcode
+                                    .as_ref()
+                                    .map_err(|m| solo.record_barcode_miss(*m))
+                                    .ok()
+                                    .map(|bc| {
+                                        let (tags, corrected) = solo.tag_barcode(bc);
+                                        outcome.barcode = Some(tags);
+                                        corrected
+                                    });
+                                (outcome, corrected)
+                            } else {
+                                (
+                                    solo.process_read(
+                                        &transcripts,
+                                        transcripts.len(),
+                                        sread.barcode.as_ref().map_err(|m| *m),
+                                        &junctions,
+                                    ),
+                                    None,
+                                )
+                            };
+                            // CB/UB: tie this read's count records to its input
+                            // index so collapsing can fill STAR's readInfo.
+                            let read_index = (base + read_idx as u64) as u32;
+                            if track_read_info {
+                                outcome.set_read_index(read_index);
+                            }
 
                             // Build SAM records for the cDNA alignment (same as SE path).
                             // Skipped entirely under `--outSAMtype None` (count-only).
@@ -2520,23 +2857,61 @@ fn align_reads_solo<W: AlignmentWriter + ?Sized>(
                                         params,
                                         n_for_mapq,
                                     )?;
-                                    // STARsolo GX/GN gene tags (Gene-feature assignment).
-                                    if params.out_sam_attributes.intersects(
-                                        crate::params::SamAttributes::GX
-                                            | crate::params::SamAttributes::GN,
-                                    ) {
-                                        let (gx, gn) = solo.gene_tags(&transcripts);
-                                        crate::io::sam::add_gene_tags(
+                                    // STARsolo gene tags, one record per alignment in
+                                    // output order.
+                                    if solo_tags
+                                        .intersects(crate::params::SamAttributes::SOLO_GENE_TAGS)
+                                    {
+                                        let mut tags = solo.gene_tag_values(&transcripts);
+                                        let mut order: Vec<usize> =
+                                            (0..transcripts.len()).collect();
+                                        order.sort_by_key(|&i| transcripts[i].output_rank);
+                                        let tags: Vec<_> = order
+                                            .iter()
+                                            .map(|&i| std::mem::take(&mut tags[i]))
+                                            .collect();
+                                        crate::io::sam::add_align_gene_tags(
                                             &mut records,
-                                            gx,
-                                            gn,
-                                            params.out_sam_attributes,
+                                            &tags,
+                                            1,
+                                            solo_tags,
                                         );
                                     }
                                     for record in records {
                                         buffer.push(record);
                                     }
                                 }
+                            }
+
+                            // STARsolo per-read barcode tags (CR/CY/UR/UY/sM/sS/sQ,
+                            // plus CB for a CB_samTagOut run) go on every record of
+                            // the read, mapped or unmapped, as in STAR.
+                            if !solo_tags.is_empty() {
+                                let values = crate::solo::SoloTagStrings::build(
+                                    sread.barcode.as_ref().ok(),
+                                    sread.barcode_read.as_ref(),
+                                    outcome.barcode,
+                                    cb_corrected,
+                                );
+                                crate::io::sam::add_solo_barcode_tags(
+                                    &mut buffer.records,
+                                    &values.as_values(),
+                                    solo_tags,
+                                );
+                                // The barcode tags arrive after the buffer put the
+                                // record's tags in `--outSAMattributes` order.
+                                for record in &mut buffer.records {
+                                    crate::io::sam::order_record_tags(
+                                        record,
+                                        &params.out_sam_attributes,
+                                    );
+                                }
+                            }
+                            if stamp_read_index {
+                                crate::io::sam::add_solo_read_index(
+                                    &mut buffer.records,
+                                    read_index,
+                                );
                             }
 
                             Ok(SoloReadProduct {
@@ -2546,7 +2921,16 @@ fn align_reads_solo<W: AlignmentWriter + ?Sized>(
                                 velocyto: outcome.velocyto,
                             })
                         })
-                        .collect()
+                        .collect();
+                    if !rg_ids.is_empty() {
+                        for (i, res) in out.iter_mut().enumerate() {
+                            if let Ok(o) = res {
+                                let fi = batch[i].cdna.file_index;
+                                apply_rg_per_file(&mut o.sam_records.records, &rg_ids, fi);
+                            }
+                        }
+                    }
+                    out
                 }
             };
             run_batch_pipeline(
@@ -2592,8 +2976,8 @@ fn align_reads_solo_pe<W: AlignmentWriter + ?Sized>(
     })?;
     info!(
         "STARsolo (5' paired-end): mate 1 (barcode + cDNA) from {}, mate 2 (cDNA) from {}",
-        m1_file.display(),
-        m2_file.display()
+        join_paths(m1_file),
+        join_paths(m2_file)
     );
     let reader = crate::solo::open_paired_reader(params)?;
 
@@ -2615,12 +2999,23 @@ fn align_reads_solo_pe<W: AlignmentWriter + ?Sized>(
     let max_multimaps = params.out_filter_multimap_nmax as usize;
     let emit_sam = params.emits_alignments();
     let output_unmapped = emit_sam && params.out_sam_unmapped != params::OutSamUnmapped::None;
+    let solo_tags = if emit_sam {
+        params.solo_sam_tags()
+    } else {
+        crate::params::SamAttributes::empty()
+    };
+    // Read indices for STAR's readInfo (the CB/UB tags, Velocyto), and the
+    // private tag that carries them to the sorted BAM's CB/UB pass.
+    let track_read_info = solo_ctx.read_info_enabled();
+    let stamp_read_index = emit_sam && solo_ctx.tag_read_info().is_some();
+    let tag_out_only = params.solo_type == params::SoloType::CbSamTagOut;
+    let keep_barcode_read = params.solo_keeps_barcode_read();
     let params_arc = Arc::new(params.clone());
 
     struct SoloReadProduct {
         sam_records: BufferedSamRecords,
         per_feature: Vec<crate::solo::FeatureOutcome>,
-        sj: Vec<crate::solo::SjCountRecord>,
+        sj: crate::solo::SjRecords,
         velocyto: Option<crate::solo::VelocytoRecord>,
     }
 
@@ -2656,8 +3051,13 @@ fn align_reads_solo_pe<W: AlignmentWriter + ?Sized>(
                     (0..n_feat).map(|_| Vec::new()).collect();
                 let mut feat_multi_gene: Vec<Vec<crate::solo::MultiGeneRecord>> =
                     (0..n_feat).map(|_| Vec::new()).collect();
-                let mut sj_batch: Vec<crate::solo::SjCountRecord> = Vec::new();
+                let mut sj_batch = crate::solo::SjRecords::default();
                 let mut velo_batch: Vec<crate::solo::VelocytoRecord> = Vec::new();
+                // STAR's no-feature records, per feature (readInfo is per feature).
+                let mut no_feature: Vec<Vec<SoloCountRecord>> =
+                    (0..n_feat).map(|_| Vec::new()).collect();
+                let mut no_feature_multi: Vec<Vec<SoloMultiRecord>> =
+                    (0..n_feat).map(|_| Vec::new()).collect();
                 for result in products {
                     let product = result?;
                     writer.write_batch(&product.sam_records.records)?;
@@ -2671,8 +3071,14 @@ fn align_reads_solo_pe<W: AlignmentWriter + ?Sized>(
                         if let Some(mg) = fo.multi_gene {
                             feat_multi_gene[fi].push(mg);
                         }
+                        if let Some(r) = fo.no_feature {
+                            no_feature[fi].push(r);
+                        }
+                        if let Some(m) = fo.no_feature_multi {
+                            no_feature_multi[fi].push(m);
+                        }
                     }
-                    sj_batch.extend(product.sj);
+                    sj_batch.append(product.sj);
                     velo_batch.extend(product.velocyto);
                 }
                 for (fi, recorder) in solo.recorders.iter().enumerate() {
@@ -2684,12 +3090,23 @@ fn align_reads_solo_pe<W: AlignmentWriter + ?Sized>(
                     if !mg.is_empty() {
                         recorder.multi_gene.lock().unwrap().extend(mg);
                     }
+                    let nf = std::mem::take(&mut no_feature[fi]);
+                    if !nf.is_empty() {
+                        recorder.no_feature.lock().unwrap().extend(nf);
+                    }
+                    let nfm = std::mem::take(&mut no_feature_multi[fi]);
+                    if !nfm.is_empty() {
+                        recorder.no_feature_multi.lock().unwrap().extend(nfm);
+                    }
                 }
                 if !sj_batch.is_empty() {
-                    solo.sj_records.lock().unwrap().extend(sj_batch);
+                    solo.sj_records.lock().unwrap().append(sj_batch);
                 }
                 if !velo_batch.is_empty() {
-                    solo.velocyto_records.lock().unwrap().extend(velo_batch);
+                    let mut store = solo.velocyto_records.lock().unwrap();
+                    for r in &velo_batch {
+                        store.push(r);
+                    }
                 }
                 Ok(true)
             };
@@ -2703,8 +3120,13 @@ fn align_reads_solo_pe<W: AlignmentWriter + ?Sized>(
                       batch: Vec<crate::solo::SoloPairedRead>|
                       -> BatchOut<SoloReadProduct> {
                     let params: &Parameters = &params_arc;
+                    let rg_ids: Vec<String> = if params.read_files_n() > 1 {
+                        params.rg_id_per_file()
+                    } else {
+                        Vec::new()
+                    };
                     let index = &index;
-                    batch
+                    let mut out: BatchOut<SoloReadProduct> = batch
                         .par_iter()
                         .enumerate()
                         .map(|(pair_idx, pread)| {
@@ -2734,6 +3156,7 @@ fn align_reads_solo_pe<W: AlignmentWriter + ?Sized>(
                             );
                             let mut buffer = BufferedSamRecords::new(params.out_sam_attributes);
                             stats.record_read_bases((m1_seq.len() + m2_seq.len()) as u64);
+                            solo.record_qualities(pread.barcode_q30, &[&m1_qual, &m2_qual]);
 
                             let (results, _pe_chimeric, n_for_mapq, unmapped_reason, best_tr) =
                                 align_paired_read(
@@ -2822,26 +3245,63 @@ fn align_reads_solo_pe<W: AlignmentWriter + ?Sized>(
                             // Solo quantification: union both mates (strand from mate 1)
                             // for a both-mapped pair; fall back to the mapped mate for
                             // half-mapped.
-                            let outcome = if !both_mapped.is_empty() {
+                            // `CB_samTagOut` corrects the barcode for the CB tag and
+                            // counts nothing, exactly as in the single-end loop.
+                            let (mut outcome, cb_corrected) = if tag_out_only {
+                                let mut outcome = crate::solo::SoloReadOutcome::default();
+                                let corrected = pread
+                                    .barcode
+                                    .as_ref()
+                                    .map_err(|m| solo.record_barcode_miss(*m))
+                                    .ok()
+                                    .map(|bc| {
+                                        let (tags, corrected) = solo.tag_barcode(bc);
+                                        outcome.barcode = Some(tags);
+                                        corrected
+                                    });
+                                (outcome, corrected)
+                            } else if !both_mapped.is_empty() {
                                 let pairs: Vec<_> = both_mapped
                                     .iter()
                                     .map(|pa| (&pa.mate1_transcript, &pa.mate2_transcript))
                                     .collect();
-                                solo.process_read_pe(&pairs, pread.barcode.as_ref(), &junctions)
+                                (
+                                    solo.process_read_pe(
+                                        &pairs,
+                                        pread.barcode.as_ref().map_err(|m| *m),
+                                        &junctions,
+                                    ),
+                                    None,
+                                )
                             } else if let Some(PairedAlignmentResult::HalfMapped {
                                 mapped_transcript,
                                 ..
                             }) = results.first()
                             {
-                                solo.process_read(
-                                    std::slice::from_ref(mapped_transcript),
-                                    1,
-                                    pread.barcode.as_ref(),
-                                    &junctions,
+                                (
+                                    solo.process_read(
+                                        std::slice::from_ref(mapped_transcript),
+                                        1,
+                                        pread.barcode.as_ref().map_err(|m| *m),
+                                        &junctions,
+                                    ),
+                                    None,
                                 )
                             } else {
-                                solo.process_read(&[], 0, pread.barcode.as_ref(), &[])
+                                (
+                                    solo.process_read(
+                                        &[],
+                                        0,
+                                        pread.barcode.as_ref().map_err(|m| *m),
+                                        &[],
+                                    ),
+                                    None,
+                                )
                             };
+                            let read_index = (base + pair_idx as u64) as u32;
+                            if track_read_info {
+                                outcome.set_read_index(read_index);
+                            }
 
                             // SAM records (skipped under `--outSAMtype None`).
                             if !emit_sam {
@@ -2895,7 +3355,7 @@ fn align_reads_solo_pe<W: AlignmentWriter + ?Sized>(
                                     .collect();
                                 // Soft-clip the fixed per-mate clips against the original
                                 // mate reads (matching SE/PE non-solo). Inert at default 10x.
-                                let records = SamWriter::build_paired_records(
+                                let mut records = SamWriter::build_paired_records(
                                     &out_read_name,
                                     &pread.mate1.sequence,
                                     &pread.mate1.quality,
@@ -2910,9 +3370,73 @@ fn align_reads_solo_pe<W: AlignmentWriter + ?Sized>(
                                     params,
                                     n_for_mapq,
                                 )?;
+                                // STARsolo gene tags: a pair is one alignment, so
+                                // both mates carry the pair's tags; pairs in output
+                                // order, as `build_paired_records` writes them.
+                                if solo_tags
+                                    .intersects(crate::params::SamAttributes::SOLO_GENE_TAGS)
+                                {
+                                    let alns: Vec<_> = both_mapped
+                                        .iter()
+                                        .map(|pa| {
+                                            crate::solo::pair_alignment(
+                                                &pa.mate1_transcript,
+                                                &pa.mate2_transcript,
+                                            )
+                                        })
+                                        .collect();
+                                    let mut tags = solo.gene_tag_values(&alns);
+                                    let mut order: Vec<usize> = (0..both_mapped.len()).collect();
+                                    order.sort_by_key(|&i| both_mapped[i].output_rank);
+                                    let tags: Vec<_> = order
+                                        .iter()
+                                        .map(|&i| std::mem::take(&mut tags[i]))
+                                        .collect();
+                                    crate::io::sam::add_align_gene_tags(
+                                        &mut records,
+                                        &tags,
+                                        2,
+                                        solo_tags,
+                                    );
+                                }
                                 for record in records {
                                     buffer.push(record);
                                 }
+                            }
+
+                            // STARsolo per-read barcode tags. sS/sQ come from the
+                            // separate barcode read when there is one, else from
+                            // the unclipped mate 1 (`--soloBarcodeMate 1`).
+                            if !solo_tags.is_empty() {
+                                let barcode_read = pread
+                                    .barcode_read
+                                    .as_ref()
+                                    .or_else(|| keep_barcode_read.then_some(&pread.mate1));
+                                let values = crate::solo::SoloTagStrings::build(
+                                    pread.barcode.as_ref().ok(),
+                                    barcode_read,
+                                    outcome.barcode,
+                                    cb_corrected,
+                                );
+                                crate::io::sam::add_solo_barcode_tags(
+                                    &mut buffer.records,
+                                    &values.as_values(),
+                                    solo_tags,
+                                );
+                                // The barcode tags arrive after the buffer put the
+                                // record's tags in `--outSAMattributes` order.
+                                for record in &mut buffer.records {
+                                    crate::io::sam::order_record_tags(
+                                        record,
+                                        &params.out_sam_attributes,
+                                    );
+                                }
+                            }
+                            if stamp_read_index {
+                                crate::io::sam::add_solo_read_index(
+                                    &mut buffer.records,
+                                    read_index,
+                                );
                             }
 
                             Ok(SoloReadProduct {
@@ -2922,7 +3446,16 @@ fn align_reads_solo_pe<W: AlignmentWriter + ?Sized>(
                                 velocyto: outcome.velocyto,
                             })
                         })
-                        .collect()
+                        .collect();
+                    if !rg_ids.is_empty() {
+                        for (i, res) in out.iter_mut().enumerate() {
+                            if let Ok(o) = res {
+                                let fi = batch[i].mate1.file_index;
+                                apply_rg_per_file(&mut o.sam_records.records, &rg_ids, fi);
+                            }
+                        }
+                    }
+                    out
                 }
             };
             run_batch_pipeline(
@@ -2969,13 +3502,13 @@ fn align_reads_paired_end<W: AlignmentWriter + ?Sized>(
 
     info!(
         "Reading paired-end from {} and {}",
-        params.read_files_in[0].display(),
-        params.read_files_in[1].display()
+        join_paths(params.mate_files(0)),
+        join_paths(params.mate_files(1))
     );
 
-    let reader = PairedFastqReader::open(
-        &params.read_files_in[0],
-        &params.read_files_in[1],
+    let reader = PairedFastqReader::open_files(
+        params.mate_files(0),
+        params.mate_files(1),
         params.read_files_command.as_deref(),
     )?
     .with_params(params);
@@ -3072,7 +3605,7 @@ fn align_reads_paired_end<W: AlignmentWriter + ?Sized>(
             // adapter is shared). Applied via clip_mate below.
             let clip_params_m1 = crate::clip::clip_params_from(params, 0);
             let clip_params_m2 = crate::clip::clip_params_from(params, 1);
-            batch
+            let mut out: BatchOut<AlignmentBatchResults> = batch
                 .par_iter()
                 .enumerate()
                 .map(|(pair_idx, paired_read)| {
@@ -3137,7 +3670,7 @@ fn align_reads_paired_end<W: AlignmentWriter + ?Sized>(
                         stats.record_alignment(0, max_multimaps);
                         stats.record_unmapped_reason(crate::stats::UnmappedReason::Other);
                         if let Some(ref q) = quant {
-                            q.counts.count_pe_read(&[], true, false, &q.gene_ann);
+                            q.count_pe_read(&[], true, false);
                         }
                         if output_unmapped {
                             // Full original mates for unmapped pairs (STAR convention).
@@ -3329,12 +3862,7 @@ fn align_reads_paired_end<W: AlignmentWriter + ?Sized>(
                         // Dereference Box<PairedAlignment> to get &PairedAlignment slice.
                         let bm_deref: Vec<&crate::align::read_align::PairedAlignment> =
                             both_mapped.iter().map(AsRef::as_ref).collect();
-                        q.counts.count_pe_read(
-                            &bm_deref,
-                            results.is_empty(),
-                            has_half_mapped,
-                            &q.gene_ann,
-                        );
+                        q.count_pe_read(&bm_deref, results.is_empty(), has_half_mapped);
                     }
 
                     // Record junction statistics
@@ -3452,6 +3980,14 @@ fn align_reads_paired_end<W: AlignmentWriter + ?Sized>(
                                 params.out_sam_attributes,
                             )?;
                         }
+                        // --outSAMsplicingStatus Yes: splicing status tag.
+                        if let Some(tx) = quant.as_ref().and_then(|q| q.splice_tag.as_ref()) {
+                            crate::quant::splice_status::tag_records_pe(
+                                &mut records,
+                                &paired_alns,
+                                tx,
+                            );
+                        }
                         for record in records {
                             buffer.push(record);
                         }
@@ -3503,7 +4039,9 @@ fn align_reads_paired_end<W: AlignmentWriter + ?Sized>(
                         signal_n_tr,
                     })
                 })
-                .collect()
+                .collect();
+            apply_rg_per_file_batch(params, &mut out, |i| batch[i].mate1.file_index);
+            out
         };
         Arc::new(process)
     };

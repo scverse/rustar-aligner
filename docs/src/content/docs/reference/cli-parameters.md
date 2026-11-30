@@ -29,7 +29,7 @@ Run `rustar-aligner --help` for the full machine-generated listing.
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
-| `--readFilesIn` | — | Input FASTQ file(s); second file is mate 2 for paired-end (required for `alignReads`). |
+| `--readFilesIn` | — | Input FASTQ file(s); second file is mate 2 for paired-end (required for `alignReads`). Several files per mate are comma-separated (`a_1.fq,b_1.fq a_2.fq,b_2.fq`) and read in order; each mate must list the same number. Compression is detected from the file contents (gzip; bzip2/zstd/xz with the matching build features) unless `--readFilesCommand` is given. A `--soloType` run appends the barcode read as the last file: `cDNA_read barcode_read`, or `cDNA_read1 cDNA_read2 barcode_read` for paired-end cDNA. |
 | `--readFilesCommand` | — | Decompression command, e.g. `zcat` for `.gz`. |
 | `--readMapNumber` | `-1` | Number of reads to map (`-1` = all). |
 | `--clip5pNbases` | `0` | Bases to clip from the 5' end of each mate. |
@@ -50,8 +50,8 @@ Run `rustar-aligner --help` for the full machine-generated listing.
 | Parameter | Default | Description |
 |-----------|---------|-------------|
 | `--outSAMstrandField` | `None` | `None` or `intronMotif`: adds the XS tag, from the junction strands of the whole alignment (both mates of a pair), and drops spliced alignments whose strand is undefined. Listing `XS` in `--outSAMattributes` turns it on, as in STAR. |
-| `--outSAMattributes` | `Standard` | Tags to include, written in the order given: `Standard` (`NH HI AS nM`), `All` (`NH HI AS nM NM MD jM jI MC ch`), `None`, or a list of `NH HI AS nM NM MD jM jI MC ch XS RG vA vG vW GX GN`. Derived tags follow the list: `RG` (read group), `XS` (`intronMotif`), `vW` (WASP), then `NM` (`--chimOutType WithinBAM`). `ch`, `vA`, `vG`, `vW`, `GX` and `GN` need BAM output, so `All` does too. Unmapped records always carry `NH HI AS nM uT` (then `RG`); the transcriptome BAM carries `NH HI` (then `RG`). |
-| `--outSAMattrRGline` | `-` | Read group line(s). Multiple blocks separated by a literal `,`. |
+| `--outSAMattributes` | `Standard` | Tags to include, written in the order given: `Standard` (`NH HI AS nM`), `All` (`NH HI AS nM NM MD jM jI MC ch`), `None`, or a list of `NH HI AS nM NM MD jM jI MC ch XS RG vA vG vW`, plus the STARsolo tags `CR CY UR UY CB UB GX GN gx gn sM sS sQ sF`. Derived tags follow the list: `RG` (read group), `XS` (`intronMotif`), `vW` (WASP), then `NM` (`--chimOutType WithinBAM`). `ch`, `vA`, `vG`, `vW` and the STARsolo tags need BAM output, so `All` does too; `CB`/`UB` need `--outSAMtype BAM SortedByCoordinate`. Unmapped records always carry `NH HI AS nM uT` (then `RG`, then any requested STARsolo barcode tags in the fixed order `CR CY CB UR UY sM sS sQ`, and `CB UB` in the sorted BAM); the transcriptome BAM carries `NH HI` (then `RG`). |
+| `--outSAMattrRGline` | `-` | Read group line(s). Multiple blocks separated by a literal `,`: one per `--readFilesIn` file, or a single one for all files. |
 | `--outSAMunmapped` | `None` | Unmapped reads in SAM: `None`, `Within`, or `Within KeepPairs`. |
 | `--outSAMmapqUnique` | `255` | MAPQ value for uniquely-mapping reads. |
 | `--outSAMmultNmax` | `-1` | Max alignments per read in SAM (`-1` = all up to `outFilterMultimapNmax`). |
@@ -154,6 +154,15 @@ Run `rustar-aligner --help` for the full machine-generated listing.
 |-----------|---------|-------------|
 | `--quantMode` | — | `GeneCounts` and/or `TranscriptomeSAM`, space-separated. |
 | `--quantTranscriptomeSAMoutput` | `BanSingleEnd_BanIndels_ExtendSoftclip` | Variant for transcriptome BAM: `BanSingleEnd`, `BanSingleEnd_ExtendSoftclip`, or the default RSEM-compatible form. |
+| `--quantTranscriptomeUnspliced` | `None` | rustar-aligner extension. `Intron` / `PreMRNA`: add one unspliced target per gene (`<gene_id>-I`: merged introns plus flanks, or the gene body) to the transcriptome BAM. `None` is STAR's behaviour. See [Bulk total RNA-seq](/rustar-aligner/guides/bulk-total-rna/). |
+| `--quantTranscriptomeUnsplicedFlank` | `-1` | rustar-aligner extension. Flank around each merged intron for `Intron`; `-1` uses the index's `sjdbOverhang`. |
+| `--quantTranscriptomeUnsplicedFasta` | `No` | rustar-aligner extension. `Yes` writes the unspliced target sequences to `Aligned.toTranscriptome.unspliced.fa`. |
+| `--quantGeneSplicing` | `No` | rustar-aligner extension. `Yes` writes bulk spliced / unspliced / ambiguous gene counts (`ReadsPerGeneSplicing.out.tab`), see [Bulk total RNA-seq](/rustar-aligner/guides/bulk-total-rna/). |
+| `--outSAMsplicingStatus` | `No` | rustar-aligner extension. `Yes` adds an `sp:A` splicing-status tag (S / U / A) to genomic SAM/BAM records. |
+| `--quantGeneCoverage` | `No` | rustar-aligner extension. `Yes` writes per-gene exonic coverage to `GeneCoverage.out.bin` for DegNorm. See [DegNorm](/rustar-aligner/guides/degnorm/). |
+| `--degNormSampleId` | basename of `--outFileNamePrefix` | rustar-aligner extension. Sample name stored in `GeneCoverage.out.bin`. |
+| `--degNormCoverageFiles` | — | rustar-aligner extension. Two or more `GeneCoverage.out.bin` files: runs the DegNorm merge (no reads, no `--runMode`) and writes `DegNorm.out/`. Tuning: `--degNormIter`, `--degNormNmfIter`, `--degNormDownsampleRate`, `--degNormMinimaxCoverage`, `--degNormSkipBaselineSelection`, `--degNormBins`, `--degNormMinHighCoverage` (see the guide). |
+| `--soloCellRangerSummary` | `No` | rustar-aligner extension. `Yes` writes `Solo.out/<feature>/CellRanger.summary.csv` for `Gene` and `GeneFull` (both needed): the fractions of all reads that map uniquely in exonic, intronic or intergenic regions, or antisense to a gene, under CellRanger's metric names. STARsolo's `Summary.csv` is unchanged. |
 
 ## Two-pass mode
 
