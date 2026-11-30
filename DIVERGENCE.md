@@ -64,22 +64,120 @@ The site that acts on those zeroed counts, however, gates on a different flag (`
 
 **Source.** `src/solo/sgt.rs`, locked by `solo::sgt::tests::too_few_frequencies_leaves_the_unseen_mass_at_zero` (asserting the exact bit pattern, since the point is that nothing was written). STAR: `SoloFeature_emptyDrops_CR.cpp`, `SimpleGoodTuring/sgt.h`.
 
+### 1.4 Bulk total-RNA options: unspliced transcriptome targets, `sp` tag, `--quantGeneSplicing`
+
+All three are rustar-aligner extensions with no STAR equivalent, and all are opt-in. Each has its own flag rather than a new value of a STAR parameter (`--quantMode`, `--outSAMattributes`), so a STAR command line never means something different here. With the defaults (`--quantTranscriptomeUnspliced None`, `--outSAMsplicingStatus No`, `--quantGeneSplicing No`) no output changes, which `tests/bulk_unspliced.rs` (`new_options_leave_existing_outputs_unchanged`) checks.
+
+**What STAR does.** `--quantMode TranscriptomeSAM` projects every alignment onto every annotated transcript whose exons contain it (`Transcriptome_quantAlign.cpp`); there are no unspliced targets, so an unspliced read inside an intron that another isoform retains is projected onto the retaining isoform only, and a read in a constitutive intron is not projected at all. STAR classifies reads as spliced / unspliced / ambiguous only for single-cell runs (STARsolo, `Transcriptome_classifyAlign.cpp` + `SoloFeature_countVelocyto.cpp`), and has no per-alignment splicing tag.
+
+**What rustar-aligner does.**
+
+- `--quantTranscriptomeUnspliced Intron|PreMRNA` appends one `<gene_id>-I` target per gene (merged introns of all isoforms plus `--quantTranscriptomeUnsplicedFlank`, or the gene body) after the annotated transcripts, and projects alignments onto them with the unchanged STAR projection, except that fragments crossing a splice junction are kept off the unspliced targets. It also writes `Aligned.toTranscriptome.targets.tsv` and, on request, the unspliced sequences.
+- `--outSAMsplicingStatus Yes` and `--quantGeneSplicing Yes` run a port of STARsolo's spliced / unspliced classification (`alignToTranscriptMinOverlap` with `minOverlapMinusOne = 6` and the 1 Mb intron cap, then the per-UMI collapse of `countVelocyto`), one read or pair standing for one UMI. Two details differ from `classifyAlign`: the containment test uses the true leftmost / rightmost aligned base of the pair, where STAR uses the first block's start and the last block's end (a `TODO` next to that line in STAR flags the case where mate 2 ends before mate 1); and blocks are sorted by position before the scan, so STAR's early exit at the last exon also holds for overlapping mates. The `sp` tag collapses over all containing transcripts regardless of gene and strand.
+
+**Why.** In ribo-depleted total RNA a large share of reads is pre-mRNA. Without unspliced targets STAR's projection gives the intronic ones to retained-intron isoforms, so isoform proportions follow the library's pre-mRNA content (see the PR for measurements, and COMBINE-lab/salmon#1229 for the same effect with Salmon decoys). Unspliced targets let the downstream EM share such reads, as splici does for single-cell data. Bulk users have no STAR option that reports how much of a library is unspliced.
+
+**Impact.** Only when the options are given. Unspliced targets add `@SQ` lines and records to `Aligned.toTranscriptome.out.bam` and change `NH` / `HI` / `MAPQ` of the reads they receive; `sp` adds one tag per record.
+
+**Source.** `src/quant/transcriptome.rs` (`with_unspliced_targets`, `unspliced_intervals`, `filter_and_project`), `src/quant/splice_status.rs`, `src/quant/mod.rs` (`QuantContext`), `src/params/mod.rs` (the three flags). STAR: `Transcriptome_quantAlign.cpp`, `Transcriptome_classifyAlign.cpp`, `SoloFeature_countVelocyto.cpp`.
+
+### 1.5 DegNorm degradation normalization (`--quantGeneCoverage`, `--degNormCoverageFiles`)
+
+A rustar-aligner extension with no STAR equivalent, opt-in. Like §1.4 it uses its own flags rather than new values of `--quantMode` or `--runMode`.
+
+**What STAR does.** Nothing: STAR has no transcript-degradation model and no per-gene coverage output.
+
+**What rustar-aligner does.** `--quantGeneCoverage Yes` accumulates per-gene, per-exonic-base coverage during alignment and writes `GeneCoverage.out.bin`. A separate run with `--degNormCoverageFiles` (two or more files, no reads) merges the samples and fits the rank-one NMF over-approximation of [DegNorm](https://nustatbioinfo.github.io/DegNorm/) (Xiong et al., *Genome Biology* 2019), writing Degradation Index scores and degradation-adjusted counts to `DegNorm.out/`.
+
+**Why.** Degradation bias is gene- and sample-specific, so a global size factor cannot remove it. DegNorm normally recovers coverage curves by re-reading sorted, indexed BAMs; the aligner already assigns each unique read to a gene for `ReadsPerGene.out.tab`, so the curves cost almost nothing to produce there.
+
+**Impact.** Only when the options are given; alignment output and `ReadsPerGene.out.tab` are unchanged (`tests/degnorm.rs`). A degradation index is defined across samples, so the merge needs at least two coverage files.
+
+**Relation to the Python DegNorm.** The fit is a port of `degnorm/nmf.py` (upstream commit 1023383): gene filter (`__main__.py:226-232`), rank-one NMF over-approximation, baseline selection, DI, scale factors, outer loop and adjusted counts. Given the same coverage matrices, DI agrees within 7e-6 and adjusted counts within 3e-5 relative (human chr21, four samples, default, `--degNormSkipBaselineSelection` and non-default iteration/bin settings). The remaining differences are float-level: upstream takes the leading singular triplet with `svds`, rustar-aligner by power iteration on the `p x p` Gram matrix. With `--degNormDownsampleRate` above 1, upstream draws each gene's sampling offset from a global random stream; rustar-aligner derives it from `--runRNGseed` and the gene index, so a run does not depend on thread count. The coverage is not DegNorm's: its BAM reader drops reads with any base outside the annotated exons, advances the reference on soft clips and insertions, assigns reads in overlapping genes by containment in one gene's exons, and treats a BAM as paired only when read names end in `.1`/`.2` (`reads.py`), so it reads STAR-style BAMs as single-end. rustar-aligner counts the exonic bases of unique reads (fragments) that overlap the exons of exactly one gene, with mate overlap counted once. On the same alignments the two coverage definitions give different matrices for most genes, so DI scores differ from a Python DegNorm run on the BAMs.
+
+**Source.** `src/quant/coverage.rs`, `src/degnorm/` (ported from DegNorm's `degnorm/nmf.py`, MIT), `src/params/mod.rs` (the flags).
+
+### 1.6 Homopolymer UMIs are rejected whichever base repeats
+
+**What STAR does.** STAR means to reject a UMI made of one repeated base, and under `CB_UMI_Simple` it does. Under `CB_UMI_Complex` it rejects only poly-A, letting poly-C, poly-G and poly-T through.
+
+The mechanism is an initialisation-order defect, not a rule. The four packed constants are built in the `SoloReadBarcode` constructor, after `ParametersSolo.cpp:368` has set `umiL = 0` for this type (`SoloReadBarcode.cpp:16-21`):
+
+```cpp
+for (uint32 jj=0;jj<4;jj++) {
+    homoPolymer[jj]=0;
+    for (uint32 ii=0; ii<pSolo.umiL;ii++)
+        homoPolymer[jj]=(homoPolymer[jj]<<2)+jj;
+};
+```
+
+but `CB_UMI_Complex` does not know its UMI length until it has extracted one, and sets it at read-processing time (`SoloReadBarcode_getCBandUMI.cpp:353-354`):
+
+```cpp
+if ( pSolo.umiL == 0 )
+    pSolo.umiL = umiSeq.size();
+```
+
+So when `umiL` is still 0 at construction, the loop body never runs and all four constants stay `0`. The check (`SoloReadBarcode_getCBandUMI.cpp:139`) then compares the packed UMI against `0` four times. Poly-A packs to `0`, because `A` is nucleotide 0, so poly-A is still caught; poly-C, poly-G and poly-T pack to non-zero values and match nothing.
+
+**What rustar-aligner does.** Rejects all four homopolymers, in every barcode geometry.
+
+**Why.** Rejecting only poly-A is an accident of when the UMI length becomes known, not a rule, on three pieces of evidence:
+
+1. **The code builds all four.** The constructor loops over all four bases to build one constant per homopolymer; it only ends up matching poly-A because `umiL` is still 0 (`ParametersSolo.cpp:368`: `umiL = 0; //this will be defined when the first barcode is processed`) and `A` encodes as 0.
+2. **STAR's documentation says all homopolymers.** `--soloUMIfiltering -` is "basic filtering: remove UMIs with N and homopolymers (similar to CellRanger 2.2.0)" (`parametersDefault:888`, `docs/STARsolo.md:436`), with no exception by base or by `--soloType`. CellRanger removes all four.
+3. **The same check rejects all four under `CB_UMI_Simple`**, where `umiL` comes from `--soloUMIlen` before the constructor runs. Nothing in the source or the commit history gives `CB_UMI_Complex` a rule of its own.
+
+Poly-A being special in RNA does not apply here: the UMI comes from the barcode read, not the cDNA. In oligo-dT chemistries the UMI sits next to the dT, so a UMI that runs into it reads as poly-T, the one homopolymer STAR's complex path lets through. Matching the accident would count poly-T UMIs as molecules.
+
+**Impact.** Under `--soloType CB_UMI_Complex`, reads whose UMI is a non-A homopolymer are dropped here and counted by STAR. On real data these are rare and are sequencing artefacts. The stats files show it too: such reads count as `noUMIhomopolymer` in `Barcodes.stats` here, and under their barcode's match (or `noNoWLmatch`) in STAR's, which also moves `Features.stats` and the "Reads With Valid Barcodes" line of `Summary.csv`. On the 10x v2 mouse chr19 fixture run as `CB_UMI_Complex`, 43 reads; the count matrices are unchanged.
+
+**Source.** `src/solo/whitelist.rs` (`check_umi`, `umi_valid_rejects_every_homopolymer`). STAR: `SoloReadBarcode.cpp:16-21`, `SoloReadBarcode_getCBandUMI.cpp:139` and `:353-354`.
+
+### 1.7 `--clipAdapterType CellRanger4` with `--clip5pNbases`: records that describe the aligned bases
+
+**What STAR does.** With `CellRanger4`, the 5' clip of mate 1 is `ClipMate` type 10. `ClipMate::clip` (`ClipMate_clip.cpp`) runs in three steps:
+
+- **Fixed bases (`:14-24`).** `Lread -= N` and `clippedN += N` always run, but the `memmove` that drops the N bases from the start of the sequence runs only `if (type==0)`. Type 0 is the 5' clip of `--clipAdapterType Hamming`; the guard was not extended to type 10, so the bases are counted as clipped but stay in the buffer.
+- **TSO (`:50-54`).** Type 10 then moves the sequence by the TSO length alone, counted from the original start of the read.
+- **Bases after the adapter (`:64-70`).** `--clip5pAfterAdapterNbases` has the same `type==0` guard.
+
+`readLoad.cpp:60-61` aligns what is left. So STAR aligns read bases `[TSO, len−N)` (before the 3' clip) where it means to align `[N+TSO, len)`: N bases it was told to discard are aligned, and N real bases at the 3' end are lost. The record is then written with a 5' soft clip of `clippedN` = N+TSO (`ReadAlign_alignBAM.cpp:224-230`, `ReadAlign_calcCIGAR.cpp:16-22`), which places SEQ N bases away from the bases that were aligned at POS. The 3' poly-A search (`:55-57`) also runs on the shifted buffer.
+
+**What rustar-aligner does.** Removes the fixed bases, then the TSO, then the bases after it, and at the 3' end the fixed bases, then the poly-A tail (STAR's amounts and order, `clip::clip_mate_cr4`), and aligns the bases that remain. Each record describes the alignment that was made.
+
+**Why.** STAR's records are not internally consistent, and its own `nM` tag shows it. On the 10x v2 mouse chr19 fixture with `--clipAdapterType CellRanger4 --clip5pNbases 5 --clip3pNbases 3`, recomputing mismatches against the genome from each primary record's POS, CIGAR and SEQ:
+
+| | primary records | recomputed = `nM` as written | recomputed = `nM` with SEQ shifted 5 bases | 0 mismatches as written |
+|---|---|---|---|---|
+| STAR | 16,880 | 2 | 16,880 | 0 |
+| rustar-aligner | 16,936 | 16,936 | 13 | 7,501 |
+
+Every STAR record matches the alignment STAR computed only once SEQ is moved by the N bases that were never removed. rustar-aligner's records match their `nM` as written. Nothing in STAR's documentation describes the shift, and no report of it was found in STAR's issue tracker (searched October 2026).
+
+**Impact.** Only `CellRanger4` with a non-zero `--clip5pNbases` (and, by the same code, `--clip5pAfterAdapterNbases`, which has not been run). Without them the two agree (fixture: all 21,732 records identical). With them, every read differs: of the 16,177 reads both map, 9,353 differ only in POS (−N on forward reads, +N on reverse, relative to rustar-aligner), and 6,824 also differ in CIGAR, locus or strand, because STAR aligned a different stretch of the read. The gene matrix differs too (fixture: 21 raw entries, 448 against 443 UMIs).
+
+**Source.** `src/clip/mod.rs` (`clip_mate_cr4`). STAR: `ClipMate_clip.cpp:14-24, 50-57, 64-70`, `readLoad.cpp:60-61`, `ReadAlign_alignBAM.cpp:224-230`, `ReadAlign_calcCIGAR.cpp:16-22`.
+
+### 1.8 `--soloCellRangerSummary`: a CellRanger-style mapping summary
+
+A rustar-aligner extension with no STAR equivalent, off by default (`No`). With the default no output changes.
+
+**What STAR does.** STARsolo writes one `Summary.csv` per feature (`SoloFeature_statsOutput.cpp`), with reads mapped to the genome and to the feature, but no split of the reads by region.
+
+**What rustar-aligner does.** With `--soloCellRangerSummary Yes` and both `Gene` and `GeneFull` in `--soloFeatures`, it also writes `Solo.out/<feature>/CellRanger.summary.csv`: of all input reads, the fractions that map uniquely and fall in exonic, intronic or intergenic regions, or antisense to a gene, under the names CellRanger's `metrics_summary.csv` uses ("Reads Mapped Confidently to Exonic Regions" and so on). The definitions are rustar-aligner's own (exonic and intronic come from the two features' overlaps) and are not claimed to equal CellRanger's. `Summary.csv` itself is never changed.
+
+**Why.** CellRanger users look at these fractions, and the two overlaps needed are computed anyway when both features run.
+
+**Source.** `src/solo/count.rs` (`write_cellranger_summary`), `src/solo/gene.rs` (`Region`).
+
 ---
 
 ## 2. Cases where rustar-aligner outperforms STAR
 
-These are not chosen divergences and not bugs: rustar-aligner reports a **higher-scoring, correct** alignment that STAR misses. They are listed here so the differential benchmark's non-exact reads are fully accounted for.
+These are not chosen divergences and not bugs: rustar-aligner reports a **higher-scoring, correct** alignment that STAR misses.
 
-### 2.1 Four PE alignments scored better than STAR
-
-On the 10k yeast PE benchmark, 4 reads differ in alignment score (AS) because STAR's combined-window stitching fails to place the pair at the better location:
-
-- `ERR12389696.844151` — rustar-aligner finds VIII:451791 with 0 mismatches; STAR reports VII:1001391 with 6 mismatches.
-- `ERR12389696.4972950` — rustar-aligner finds the correct **spliced** mate 2; STAR reports it unspliced.
-
-**Impact.** rustar-aligner's result is the better alignment in each case. These are counted against exact faithfulness in the raw metric but are improvements, not regressions.
-
-**Source.** See `STAR-RS-COMPARISON.md`, and the PE benchmark section of `CONTRIBUTING.md`.
+There are none at present. The four yeast PE reads once listed here now match STAR exactly, as does every record of the yeast 10k and 100k SE and PE benchmarks.
 
 ---
 
@@ -153,6 +251,22 @@ On the 10k yeast PE benchmark, 4 reads differ in alignment score (AS) because ST
 
 ---
 
+### 3.4 `CB_UMI_Complex`: the `Barcodes.stats` bin of two kinds of rejected read
+
+**What STAR does.** Under `CB_UMI_Complex`, STAR checks the UMI first and then matches each cell-barcode segment to its own whitelist, in order (`SoloReadBarcode_getCBandUMI.cpp:356-420`). The first failure sets `cbMatch`, which picks the read's `Barcodes.stats` bin. Two consequences:
+- a read with one mismatch in each of two segments is `cbMatch` -12, counted as `noTooManyMM`;
+- a read with a rejected UMI keeps the UMI's code (`noNinUMI` or `noUMIhomopolymer`) even when a segment cannot be extracted.
+
+**What rustar-aligner does.** It matches the concatenated segments against the product of the segment whitelists. A read with mismatches in two segments is two mismatches from every entry, so it is counted as `noNoWLmatch`. A barcode read too short for a segment is counted as `noNoCB` before its UMI is checked.
+
+**Why.** Not chosen: per-segment matching is not ported yet. The product whitelist gives the same match as STAR for a read with at most one mismatched segment, which is every read STAR counts.
+
+**Impact.** Only the bins of reads that both tools reject: the count matrices, `Features.stats` and `Summary.csv` are unchanged. On the 10x v2 mouse chr19 fixture run as `CB_UMI_Complex`, `Barcodes.stats` differs from STAR's only by the reads of §1.6.
+
+**Source.** `src/solo/mod.rs` (`SoloBarcodeLayout::extract`), `src/solo/whitelist.rs` (`CbWhitelist::load_complex`). STAR: `SoloReadBarcode_getCBandUMI.cpp:356-420`.
+
+---
+
 ## 4. Implementation divergences (no intended output difference)
 
 These differ in *how* a result is produced, not *what* is produced. They are documented so a reviewer chasing a discrepancy knows the mechanism differs by design.
@@ -191,15 +305,28 @@ rustar-aligner uses an in-tree splitmix64 (`src/rng.rs`) rather than the `rand` 
 
 **Source.** `src/junction/gtf.rs` (`open_annotation`).
 
+### 4.5 Compressed FASTQ input detected by magic bytes
+
+**What STAR does.** Reads `--readFilesIn` as plain text unless `--readFilesCommand` names a decompressor (`zcat`, `bunzip2 -c`, ...), which STAR runs per file (`Parameters_openReadsFiles.cpp:21-70`). It does no detection of its own.
+
+**What rustar-aligner does.** Without `--readFilesCommand`, it peeks each input's first bytes and decodes gzip (always), and bzip2, Zstandard and XZ when built with the `bz2`, `zstd` and `xz` Cargo features. Anything else is read as plain text, whatever the file name. A recognised format whose feature is not compiled in is an error, not garbage fed to the parser. With `--readFilesCommand`, no detection happens, exactly as in STAR.
+
+**Why.** Extension-based gzip detection was already a local convenience; content detection makes it independent of file names and covers stdin and pipes.
+
+**Impact.** Input STAR would reject (compressed data without `--readFilesCommand`) is accepted. No alignment output changes for input both accept.
+
+**Source.** `src/io/compression.rs`, called from `FastqReader::open` in `src/io/fastq.rs`.
+
 ## 5. Known residual single-read differences
 
-These are **not** deliberate divergences — they are tracked residual diffs on the 10k yeast benchmark, kept here for completeness. Each is a single read; none is a systematic behaviour difference.
+These are **not** deliberate divergences. They are the differences `test/parity_suite.sh` finds, kept here so that each one is fixed or explained before v0.2.0 (README, *Comparison with STAR 2.7.11b*). Read names are from that suite's datasets.
 
-- **1 SE CIGAR-only diff** — `ERR12389696.13573895`: both tools align to XV:218357, MAPQ 255, identical score (AS=133), but place a 1-base insertion differently (`100M1I45M4S` vs STAR's `108M1I37M4S`). The 71-base seed is found at a different position within a long homopolymer run (a seed-level tie); resolving it requires reproducing STAR's exact Lmapped chain path.
-- **1 STAR-only PE mate** — `ERR12389696.18919121`: an SA-level difference.
-- **1 rustar-aligner-only PE mate** — `ERR12389696.6302610`: a pre-existing false positive.
-
-See `ROADMAP.md` and `STAR-RS-COMPARISON.md` for the current status of these.
+- **`nM` and mate order on multi-mapping pairs.** Human chr21 `ERR188021.1648513` and `ERR188021.1662773`, plus 21 pairs of the fusion set (e.g. `fustut00000271e5`, `fustut00000282b2`). The loci, CIGARs, `AS` and MAPQ match STAR's. On some alignments `nM` is 1–2 lower than STAR's, and in 11 of the 21 fusion pairs the mates are written in the opposite order.
+- **Same-span alignments collapsed.** Fusion set `fustut000009a03e`, `fustut000009a03f`, `fustut0000167ff6`. STAR keeps two alignments with the same mate positions but different indel or splice placement inside one mate; rustar-aligner keeps one, so `NH` is one lower.
+- **A pair STAR leaves unmapped.** Human chr21 `ERR188021.1789477`: rustar-aligner maps it to 10 loci (`AS` 136, spliced), adding 2 lines to `SJ.out.tab`.
+- **Unmapped-read category.** Some unmapped reads are counted as "too short" in `Log.final.out` (and `uT:1`), where STAR has "other" (`uT:0`): yeast 100k PE 1 (`ERR12389696.13360341`), human chr21 PE 17, fusion 73. For the yeast pair, STAR builds no alignment window, while rustar-aligner builds one, aligns 31 points and rejects it as too short.
+- **STARsolo `GeneFull` multi-mappers.** With `--soloMultiMappers`, STAR counts one multi-gene read whose barcode needed 1MM_multi correction, and rustar-aligner drops it (`UniqueAndMult-*.mtx`, one `Features.stats` line).
+- **STARsolo `SJ` with `--soloUMIdedup 1MM_CR`.** STAR collapses 4 more SJ UMIs than rustar-aligner on the mouse chr19 fixture (SJ `matrix.mtx`, `Features.stats`, `Summary.csv`).
 
 ---
 

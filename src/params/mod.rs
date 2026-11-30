@@ -526,8 +526,11 @@ pub struct Parameters {
     pub genome_transform_vcf: Option<PathBuf>,
 
     // ── Read files ──────────────────────────────────────────────────────
-    /// Input read file(s); second file is mate 2 for paired-end
-    #[arg(long = "readFilesIn", num_args = 1..=2)]
+    /// Input read file(s): mate 1, then mate 2 for paired-end. Several files
+    /// per mate are comma-separated (`a_1.fq,b_1.fq a_2.fq,b_2.fq`). A solo
+    /// run adds the barcode read as the last file
+    /// (`cDNA_read [cDNA_read2] barcode_read`).
+    #[arg(long = "readFilesIn", num_args = 1..=3)]
     pub read_files_in: Vec<PathBuf>,
 
     /// Command to decompress input files (e.g. "zcat" for .gz)
@@ -1140,6 +1143,109 @@ pub struct Parameters {
     )]
     pub quant_transcriptome_sam_output: crate::quant::transcriptome::QuantTranscriptomeSAMoutput,
 
+    /// rustar-aligner extension (not in STAR), for `--quantMode
+    /// TranscriptomeSAM` on total RNA-seq: add one unspliced target per gene,
+    /// named `<gene_id>-I`, after the annotated transcripts.
+    ///   * `None` (default): STAR behaviour, annotated transcripts only
+    ///   * `Intron`: the gene's merged annotated introns plus flanks
+    ///   * `PreMRNA`: the whole gene body
+    ///
+    /// Unspliced reads and pairs are projected onto every compatible target,
+    /// spliced and unspliced; fragments crossing a junction only onto
+    /// spliced ones.
+    #[arg(long = "quantTranscriptomeUnspliced", default_value = "None")]
+    pub quant_transcriptome_unspliced: crate::quant::transcriptome::QuantTranscriptomeUnspliced,
+
+    /// Flank (bases) added on each side of every merged intron for
+    /// `--quantTranscriptomeUnspliced Intron`; -1 (default) uses the index's
+    /// sjdbOverhang, i.e. read length - 1 by STAR's convention.
+    #[arg(
+        long = "quantTranscriptomeUnsplicedFlank",
+        default_value_t = -1,
+        allow_hyphen_values = true
+    )]
+    pub quant_transcriptome_unspliced_flank: i64,
+
+    /// rustar-aligner extension: `Yes` also writes the unspliced target
+    /// sequences to `Aligned.toTranscriptome.unspliced.fa` (Salmon's alignment
+    /// mode needs them next to the transcript FASTA). `No` by default, as
+    /// the file is of the order of the genome size.
+    #[arg(long = "quantTranscriptomeUnsplicedFasta", default_value = "No")]
+    pub quant_transcriptome_unspliced_fasta: String,
+
+    /// rustar-aligner extension (not in STAR): `Yes` writes per-gene spliced /
+    /// unspliced / ambiguous counts for bulk data
+    /// (`ReadsPerGeneSplicing.out.tab` and `.summary.tsv`), using STARsolo's
+    /// spliced / unspliced rules. Needs a GTF-aware index.
+    #[arg(long = "quantGeneSplicing", default_value = "No")]
+    pub quant_gene_splicing: String,
+
+    /// rustar-aligner extension (not in STAR): `Yes` adds an `sp:A` tag to the
+    /// genomic SAM/BAM records with the alignment's splicing status against
+    /// the annotation (S spliced, U unspliced, A ambiguous). Needs a
+    /// GTF-aware index. Kept out of `--outSAMattributes` so that STAR's
+    /// parameter keeps STAR's meaning.
+    #[arg(long = "outSAMsplicingStatus", default_value = "No")]
+    pub out_sam_splicing_status: String,
+
+    /// rustar-aligner extension (not in STAR): `Yes` writes
+    /// `<feature>/CellRanger.summary.csv` for the `Gene` and `GeneFull`
+    /// features: the fractions of all reads that map uniquely in exonic,
+    /// intronic or intergenic regions, or antisense to a gene, under
+    /// CellRanger's metric names. Needs both features.
+    #[arg(long = "soloCellRangerSummary", default_value = "No")]
+    pub solo_cellranger_summary: String,
+
+    // ── DegNorm (rustar-aligner extension, not STAR) ────────────────────
+    /// `Yes` writes per-gene, per-exonic-base coverage to
+    /// `GeneCoverage.out.bin` for the DegNorm merge (`--degNormCoverageFiles`).
+    /// Uses the GeneCounts gene model and its unique-read rule.
+    #[arg(long = "quantGeneCoverage", default_value = "No")]
+    pub quant_gene_coverage: String,
+
+    /// Sample name recorded in `GeneCoverage.out.bin`
+    /// (`--quantGeneCoverage Yes`). Defaults to the basename of
+    /// `--outFileNamePrefix`.
+    #[arg(long = "degNormSampleId", default_value = "")]
+    pub deg_norm_sample_id: String,
+
+    /// `GeneCoverage.out.bin` files, one per sample. Giving them runs the
+    /// DegNorm merge instead of an alignment. At least two are required: a
+    /// degradation index is defined across samples, not within one.
+    #[arg(long = "degNormCoverageFiles", num_args = 0.., value_name = "FILE")]
+    pub deg_norm_coverage_files: Vec<PathBuf>,
+
+    /// Outer DegNorm iterations (DegNorm's `--iter`).
+    #[arg(long = "degNormIter", default_value_t = 5)]
+    pub deg_norm_iter: usize,
+
+    /// NMF-OA iterations per gene per outer iteration (DegNorm's `--nmf-iter`).
+    #[arg(long = "degNormNmfIter", default_value_t = 100)]
+    pub deg_norm_nmf_iter: usize,
+
+    /// Systematic "take every" downsample rate over transcript positions
+    /// (DegNorm's `--downsample-rate`); 1 = no downsampling.
+    #[arg(long = "degNormDownsampleRate", default_value_t = 1)]
+    pub deg_norm_downsample_rate: usize,
+
+    /// A gene enters the DegNorm fit only if its largest coverage over all
+    /// samples reaches this value (DegNorm's `--minimax-coverage`).
+    #[arg(long = "degNormMinimaxCoverage", default_value_t = 0)]
+    pub deg_norm_minimax_coverage: u32,
+
+    /// Skip baseline selection: faster, less accurate DI scores.
+    #[arg(long = "degNormSkipBaselineSelection", default_value_t = false)]
+    pub deg_norm_skip_baseline_selection: bool,
+
+    /// Number of bins used by baseline selection.
+    #[arg(long = "degNormBins", default_value_t = 20)]
+    pub deg_norm_bins: usize,
+
+    /// Minimum number of high-coverage transcript positions required before a
+    /// gene is sent through baseline selection.
+    #[arg(long = "degNormMinHighCoverage", default_value_t = 50)]
+    pub deg_norm_min_high_coverage: usize,
+
     // ── Two-pass ────────────────────────────────────────────────────────
     /// Two-pass mode: None or Basic
     #[arg(long = "twopassMode", default_value = "None")]
@@ -1233,6 +1339,11 @@ pub struct Parameters {
     #[arg(long = "soloCBwhitelist", num_args = 1.., default_values_t = vec!["None".to_string()])]
     pub solo_cb_whitelist: Vec<String>,
 
+    /// How cell barcodes are represented: `Sequence` (2-bit packed ACGT, the
+    /// default).
+    #[arg(long = "soloCBtype", default_value = "Sequence")]
+    pub solo_cb_type: String,
+
     /// 1-based start position of the cell barcode in the barcode read.
     #[arg(long = "soloCBstart", default_value_t = 1)]
     pub solo_cb_start: u32,
@@ -1266,6 +1377,17 @@ pub struct Parameters {
     /// STAR's shared-memory genome-loading modes are a no-op here.
     #[arg(long = "genomeLoad", default_value = "NoSharedMemory")]
     pub genome_load: String,
+
+    /// Adapter sequence that `--soloCBposition` / `--soloUMIposition` anchor
+    /// codes 2 and 3 are measured from. `-` (the default) means no adapter, so
+    /// only the read-start and read-end anchors are usable.
+    #[arg(long = "soloAdapterSequence", default_value = "-")]
+    pub solo_adapter_sequence: String,
+
+    /// Mismatches tolerated when locating `--soloAdapterSequence` in the
+    /// barcode read.
+    #[arg(long = "soloAdapterMismatchesNmax", default_value_t = 1)]
+    pub solo_adapter_mismatches_nmax: usize,
 
     /// `CB_UMI_Complex` cell-barcode segment positions, one per segment, as
     /// `startAnchor_startDist_endAnchor_endDist`. Only read-start anchoring
@@ -1317,6 +1439,14 @@ pub struct Parameters {
     #[arg(long = "soloMultiMappers", num_args = 1.., default_values_t = vec!["Unique".to_string()])]
     pub solo_multi_mappers: Vec<String>,
 
+    /// Third column of `features.tsv`. STAR's default is `Gene Expression`;
+    /// the sentinel `-` suppresses the column entirely.
+    #[arg(
+        long = "soloOutFormatFeaturesGeneField3",
+        default_value = "Gene Expression"
+    )]
+    pub solo_out_format_features_gene_field3: String,
+
     /// Output directory name for solo matrices (relative to `--outFileNamePrefix`).
     #[arg(long = "soloOutFileNames", num_args = 1.., default_values_t = vec!["Solo.out/".to_string(), "features.tsv".to_string(), "barcodes.tsv".to_string(), "matrix.mtx".to_string()])]
     pub solo_out_file_names: Vec<String>,
@@ -1326,15 +1456,6 @@ pub struct Parameters {
     /// that STARsolo writes (so the byte-for-byte STARsolo comparison still holds).
     #[arg(long = "soloOutGzip", default_value = "no")]
     pub solo_out_gzip: String,
-
-    /// Velocyto ambiguous-molecule handling (rustar extension beyond STARsolo).
-    /// `yes` (default) writes the three `spliced`/`unspliced`/`ambiguous` matrices
-    /// like STARsolo — exon-only molecules with no junction/intron evidence stay in
-    /// `ambiguous`. `no` resolves those molecules to `spliced` (an exon-only read is
-    /// most likely mature mRNA; cf. He, Soneson & Patro 2023) and writes only
-    /// `spliced`/`unspliced`, with no `ambiguous.mtx`.
-    #[arg(long = "soloVelocytoAmbiguous", default_value = "yes")]
-    pub solo_velocyto_ambiguous: String,
 
     /// Strand of the read relative to the gene for counting: Forward, Reverse, Unstranded.
     #[arg(long = "soloStrand", default_value = "Forward")]
@@ -1359,6 +1480,12 @@ pub struct Parameters {
     /// white space wrapped in double quotes. Written to the `@CO` header line.
     #[arg(skip)]
     pub star_command_line: Option<String>,
+
+    /// Per-mate list of read files after splitting each `--readFilesIn` entry on
+    /// commas and prepending `--readFilesPrefix` (STAR `readFilesNames`). Filled
+    /// by `parse_from`; all mates have the same number of files.
+    #[arg(skip)]
+    pub read_files_names: Vec<Vec<PathBuf>>,
 }
 
 impl Parameters {
@@ -1385,6 +1512,49 @@ impl Parameters {
         self.out_sam_type.format != OutSamFormat::None
     }
 
+    /// Whether the run writes BAM: STAR's `outBAMunsorted || outBAMcoord`,
+    /// set by `--outSAMtype` alone (`--outStd` only redirects one of them).
+    /// STAR emits the STARsolo tags in BAM records only.
+    pub fn bam_output(&self) -> bool {
+        self.out_sam_type.format == OutSamFormat::Bam
+    }
+
+    /// Whether a coordinate-sorted BAM is produced, STAR's `outBAMcoord`.
+    /// `CB`/`UB` can only be written there, since both are known only after
+    /// the solo counting pass.
+    pub fn bam_sorted_output(&self) -> bool {
+        self.bam_output() && self.out_sam_type.bam_sorted
+    }
+
+    /// The STARsolo tags this run actually emits: those requested via
+    /// `--outSAMattributes` that reach a BAM record. Empty for SAM text output,
+    /// which STAR never decorates with them.
+    pub fn solo_sam_tags(&self) -> SamAttributes {
+        if self.bam_output() {
+            self.out_sam_attributes & SamAttributes::SOLO_TAGS
+        } else {
+            SamAttributes::empty()
+        }
+    }
+
+    /// Whether the run has to track STAR's readInfo, the per-read (cell,
+    /// corrected UMI) pair that UMI collapsing fills and the sorted-BAM writer
+    /// turns into `CB`/`UB`. `CB_samTagOut` corrects the barcode inline instead,
+    /// and does no collapsing at all.
+    pub fn solo_read_info_needed(&self) -> bool {
+        self.solo_type != SoloType::CbSamTagOut
+            && self
+                .solo_sam_tags()
+                .intersects(SamAttributes::CB | SamAttributes::UB)
+    }
+
+    /// Whether the whole barcode read has to be kept around (the `sS`/`sQ` tags
+    /// are the only consumers).
+    pub fn solo_keeps_barcode_read(&self) -> bool {
+        self.solo_sam_tags()
+            .intersects(SamAttributes::SS | SamAttributes::SQ)
+    }
+
     /// Whether `--chimOutType` includes `Junctions` (write Chimeric.out.junction).
     pub fn chim_out_junctions(&self) -> bool {
         self.chim_out_type.iter().any(|s| s == "Junctions")
@@ -1408,6 +1578,64 @@ impl Parameters {
                 _ => None,
             })
             .unwrap_or(true)
+    }
+
+    /// Split each `--readFilesIn` entry on commas and prepend
+    /// `--readFilesPrefix` (`-` means none), as `Parameters_readFilesInit.cpp`:
+    /// a trailing comma is dropped and every mate must list the same number of
+    /// files.
+    pub fn build_read_files_names(&self) -> Result<Vec<Vec<PathBuf>>, String> {
+        let prefix = if self.read_files_prefix == "-" {
+            ""
+        } else {
+            self.read_files_prefix.as_str()
+        };
+        let mut names: Vec<Vec<PathBuf>> = Vec::with_capacity(self.read_files_in.len());
+        for (imate, entry) in self.read_files_in.iter().enumerate() {
+            let entry = entry.to_string_lossy();
+            let mut parts: Vec<&str> = entry.split(',').collect();
+            if parts.len() > 1 && parts.last().is_some_and(|p| p.is_empty()) {
+                parts.pop();
+            }
+            if let Some(prev) = names.last()
+                && prev.len() != parts.len()
+            {
+                // STAR's text, including its `imate-1` for the previous mate
+                // (`Parameters_readFilesInit.cpp`).
+                return Err(format!(
+                    "EXITING: because of fatal INPUT ERROR: number of input files for mate{}={} \
+                     is not equal to that for mate{}={}\n\
+                     Make sure that the number of files in --readFilesIn is the same for both mates",
+                    imate + 1,
+                    parts.len(),
+                    imate - 1,
+                    prev.len()
+                ));
+            }
+            names.push(
+                parts
+                    .iter()
+                    .map(|f| PathBuf::from(format!("{prefix}{f}")))
+                    .collect(),
+            );
+        }
+        Ok(names)
+    }
+
+    /// Number of read files per mate (STAR `readFilesN`); 0 when none given.
+    pub fn read_files_n(&self) -> usize {
+        self.read_files_names.first().map_or(0, Vec::len)
+    }
+
+    /// Files of mate `imate` (empty slice if absent).
+    pub fn mate_files(&self, imate: usize) -> &[PathBuf] {
+        self.read_files_names.get(imate).map_or(&[], Vec::as_slice)
+    }
+
+    /// Read group ID for each read file index (`outSAMattrRG`); empty without an
+    /// RG line.
+    pub fn rg_id_per_file(&self) -> Vec<String> {
+        self.rg_ids().unwrap_or_default()
     }
 
     /// True if the user provided a non-default `--outSAMattrRGline`.
@@ -1467,12 +1695,15 @@ impl Parameters {
                 first.trim_start_matches("ID:").to_string()
             })
             .collect();
-        let n_files = self.read_files_in.len().max(1);
+        let n_files = self.read_files_n().max(1);
         if ids.len() > 1 && ids.len() != n_files {
             return Err(crate::error::Error::Parameter(format!(
-                "--outSAMattrRGline: {} RG entries does not match --readFilesIn count {} (must be 1 or N)",
-                ids.len(),
-                n_files
+                "EXITING: because of fatal INPUT ERROR: number of input read files: {} does not \
+                 agree with number of read group RG entries: {}\n\
+                 Make sure that the number of RG lines in --outSAMattrRGline is equal to either 1, \
+                 or the number of input read files in --readFilesIn",
+                n_files,
+                ids.len()
             )));
         }
         if ids.len() == 1 {
@@ -1635,10 +1866,25 @@ impl Parameters {
         if params.run_mode() == RunMode::AlignReads
             && params.read_files_in.is_empty()
             && params.solo_type != SoloType::SmartSeq
+            && params.deg_norm_coverage_files.is_empty()
         {
             return Err(command.error(
                 ErrorKind::MissingRequiredArgument,
                 "--readFilesIn is required when --runMode alignReads",
+            ));
+        }
+
+        // A third read file only means anything to a solo run, where it is the
+        // barcode read (`Parameters.cpp:831-836`).
+        if params.read_files_in.len() > 2 && !params.solo_enabled() {
+            return Err(command.error(
+                ErrorKind::InvalidValue,
+                format!(
+                    "EXITING: because of fatal input ERROR: number of read mates files > 2: {}\n\
+                     SOLUTION:specify only one or two files in the --readFilesIn option. If file \
+                     names contain spaces, use quotes: \"file name\"",
+                    params.read_files_in.len()
+                ),
             ));
         }
 
@@ -1703,6 +1949,26 @@ impl Parameters {
                 return Err(command.error(
                     ErrorKind::MissingRequiredArgument,
                     "--sjdbGTFfile is required when --runMode liftOver",
+                ));
+            }
+        }
+
+        // --degNormCoverageFiles runs the DegNorm merge of per-sample
+        // GeneCoverage files instead of an alignment. A degradation index is
+        // defined across samples, so one file is never enough.
+        if !params.deg_norm_coverage_files.is_empty() {
+            if params.deg_norm_coverage_files.len() < 2 {
+                return Err(command.error(
+                    ErrorKind::MissingRequiredArgument,
+                    "--degNormCoverageFiles needs at least 2 files (one per sample); \
+                     a degradation index is defined across samples, not within one",
+                ));
+            }
+            if params.run_mode() != RunMode::AlignReads || !params.read_files_in.is_empty() {
+                return Err(command.error(
+                    ErrorKind::ArgumentConflict,
+                    "--degNormCoverageFiles runs the DegNorm merge on its own; \
+                     it cannot be combined with --runMode or --readFilesIn",
                 ));
             }
         }
@@ -1794,9 +2060,59 @@ impl Parameters {
             ));
         }
 
-        // quantMode GeneCounts needs a gene model: --sjdbGTFfile here, or the
-        // annotation tables of a GTF-built index (checked when the index is
-        // loaded, as STAR's Transcriptome constructor does).
+        // quantMode GeneCounts (and --quantGeneCoverage) need a gene model:
+        // --sjdbGTFfile here, or the annotation tables of a GTF-built index
+        // (checked when the index is loaded, as STAR's Transcriptome
+        // constructor does).
+
+        // Split every --readFilesIn entry on commas (STAR `readFilesNames`) and
+        // prepend --readFilesPrefix to each file name (plain string concatenation,
+        // Parameters_readFilesInit.cpp).
+        match params.build_read_files_names() {
+            Ok(names) => params.read_files_names = names,
+            Err(e) => return Err(command.error(ErrorKind::InvalidValue, e)),
+        }
+
+        // --clipAdapterType, as `ParametersClip_initialize.cpp:11-30`.
+        if !matches!(params.clip_adapter_type.as_str(), "Hamming" | "CellRanger4") {
+            return Err(command.error(
+                ErrorKind::InvalidValue,
+                format!(
+                    "EXITING because of fatal PARAMETER error: --clipAdapterType = {} is not a \
+                     valid option\nSOLUTION: use valid --clipAdapterType options: Hamming OR \
+                     CellRanger4",
+                    params.clip_adapter_type
+                ),
+            ));
+        }
+        if params.clip_adapter_type == "CellRanger4" {
+            if params.clip3p_adapter_seq != "-" {
+                return Err(command.error(
+                    ErrorKind::ArgumentConflict,
+                    "EXITING because of fatal PARAMETER error: --clipAdapterType CellRanger4 uses \
+                     fixed sequences for 3' polyA adapters.\nSOLUTION: Do not use \
+                     --clip5pAdapter* options.",
+                ));
+            }
+            // CellRanger4 sets one 5' adapter (the TSO), so STAR's per-mate count
+            // check fails for two mates (`ParametersClip_initialize.cpp:56-61`).
+            // A separate barcode read is the last file and not a mate
+            // (`ParametersSolo.cpp:130`).
+            let n_files = params.read_files_in.len();
+            let read_nmates = if params.solo_enabled() && params.solo_barcode_mate == 0 {
+                n_files.saturating_sub(1).max(1)
+            } else {
+                n_files
+            };
+            if read_nmates == 2 {
+                return Err(command.error(
+                    ErrorKind::ArgumentConflict,
+                    "EXITING because of fatal PARAMETER error: --clip5pAdapterSeq has to contain 2 \
+                     values to match the number of mates.\nSOLUTION: specify 2values in \
+                     --clip5pAdapterSeq , for no clipping use -",
+                ));
+            }
+        }
 
         // Read group: `RG` in outSAMattributes without an RG line is a fatal
         // error (STAR: Parameters_samAttributes.cpp:206). STAR's "All" preset
@@ -1867,13 +2183,38 @@ impl Parameters {
             ));
         }
 
-        // --readFilesPrefix is prepended to every input read path, so apply it
-        // here and let every consumer see the final paths.
-        if !params.read_files_prefix.is_empty() {
-            let prefix = std::path::Path::new(&params.read_files_prefix);
-            for rf in &mut params.read_files_in {
-                *rf = prefix.join(&*rf);
+        for (flag, value) in [
+            ("--quantGeneSplicing", &params.quant_gene_splicing),
+            ("--outSAMsplicingStatus", &params.out_sam_splicing_status),
+            ("--quantGeneCoverage", &params.quant_gene_coverage),
+            ("--soloCellRangerSummary", &params.solo_cellranger_summary),
+        ] {
+            if !matches!(value.as_str(), "Yes" | "No") {
+                return Err(command.error(
+                    ErrorKind::InvalidValue,
+                    format!("{flag} must be Yes or No, got '{value}'"),
+                ));
             }
+        }
+
+        // --quantTranscriptomeUnspliced* only make sense with TranscriptomeSAM.
+        if !matches!(
+            params.quant_transcriptome_unspliced_fasta.as_str(),
+            "Yes" | "No"
+        ) {
+            return Err(command.error(
+                ErrorKind::InvalidValue,
+                "--quantTranscriptomeUnsplicedFasta must be Yes or No",
+            ));
+        }
+        if params.quant_transcriptome_unspliced
+            != crate::quant::transcriptome::QuantTranscriptomeUnspliced::None
+            && !params.quant_transcriptome_sam()
+        {
+            return Err(command.error(
+                ErrorKind::MissingRequiredArgument,
+                "--quantTranscriptomeUnspliced requires --quantMode TranscriptomeSAM",
+            ));
         }
 
         // Validate --outSAMmode.
@@ -1955,6 +2296,19 @@ impl Parameters {
             }
         }
 
+        // --soloCBtype: only 2-bit packed ACGT barcodes are supported. `String`
+        // needs a different whitelist representation entirely, so refuse rather
+        // than silently pack a non-ACGT barcode into nonsense.
+        if params.solo_cb_type != "Sequence" {
+            return Err(command.error(
+                ErrorKind::InvalidValue,
+                format!(
+                    "--soloCBtype {} is not supported; expected Sequence",
+                    params.solo_cb_type
+                ),
+            ));
+        }
+
         // ── STARsolo validation ─────────────────────────────────────────
         if params.run_mode() == RunMode::AlignReads && params.solo_enabled() {
             // CB_UMI_Complex needs one CB position + whitelist per segment.
@@ -1983,19 +2337,26 @@ impl Parameters {
                     "--soloType SmartSeq requires --readFilesManifest (a TSV of read1<TAB>read2<TAB>cellID per cell)",
                 ));
             }
-            // CB_UMI_Simple needs exactly two read files: cDNA + barcode read.
+            // Barcode-read chemistries take `cDNA_read [cDNA_read2] barcode_read`:
+            // two files single-end, three when the cDNA is paired-end.
+            // `--soloBarcodeMate 1` is the exception (barcode on mate 1, two cDNA
+            // files, no barcode file), handled below.
             if matches!(
                 params.solo_type,
                 SoloType::CbUmiSimple | SoloType::CbUmiComplex | SoloType::CbSamTagOut
-            ) && params.read_files_in.len() != 2
+            ) && params.solo_barcode_mate == 0
+                && !matches!(params.read_files_in.len(), 2 | 3)
             {
+                // `ParametersSolo.cpp:125-129`; more than three files is refused
+                // by the argument parser.
                 return Err(command.error(
                     ErrorKind::InvalidValue,
-                    format!(
-                        "--soloType {} requires exactly two --readFilesIn files (cDNA read then barcode read); got {}",
-                        params.solo_type,
-                        params.read_files_in.len()
-                    ),
+                    "EXITING because of fatal PARAMETERS error: --soloType (except SmartSeq) with \
+                     --soloBarcodeMate 0 (default) require 2 reads or 3 reads, where the last read \
+                     is the barcode read.\n\
+                     SOLUTION: if barcode is in a separate mate, specify it as the last file in \
+                     --readFilesIn. If barcode sequence is a part of one of the mates, specify that \
+                     mate with --soloBarcodeMate 1 (or 2 or 3)",
                 ));
             }
             // soloBarcodeMate: 0 (separate barcode read) or 1 (barcode on mate 1,
@@ -2007,6 +2368,15 @@ impl Parameters {
                         return Err(command.error(
                             ErrorKind::InvalidValue,
                             "--soloBarcodeMate 1 is only supported with --soloType CB_UMI_Simple",
+                        ));
+                    }
+                    if params.read_files_in.len() != 2 {
+                        return Err(command.error(
+                            ErrorKind::InvalidValue,
+                            format!(
+                                "--soloBarcodeMate 1 requires exactly two --readFilesIn cDNA mate files; got {}",
+                                params.read_files_in.len()
+                            ),
                         ));
                     }
                     // The barcode region of that mate is not cDNA, and nothing
@@ -2048,6 +2418,98 @@ impl Parameters {
                     ));
                 }
             }
+            let velocyto = params.solo_features.iter().any(|f| f == "Velocyto");
+            if velocyto && params.solo_type == SoloType::SmartSeq {
+                // `ParametersSolo.cpp:238-241`.
+                return Err(command.error(
+                    ErrorKind::InvalidValue,
+                    "EXITING because of fatal PARAMETERS error: --soloFeatures Velocyto is \
+                     presently not compatible with --soloType SmartSeq .\n\
+                     SOLUTION: re-run without --soloFeatures Velocyto .",
+                ));
+            }
+            // Velocyto takes its cells and UMIs from the Gene feature's readInfo
+            // (`SoloFeature_countVelocyto.cpp:33-34`). STAR does not check that
+            // Gene is listed and crashes without it; refused here instead.
+            if velocyto && !params.solo_features.iter().any(|f| f == "Gene") {
+                return Err(command.error(
+                    ErrorKind::InvalidValue,
+                    "--soloFeatures Velocyto requires Gene in --soloFeatures: Velocyto takes \
+                     its cells and UMIs from the Gene feature (STAR crashes without it)",
+                ));
+            }
+            // In STAR's order: the whitelist match type (`init_CBmatchWL`,
+            // `ParametersSolo.cpp:672-683`), then CB/UB (`:403-435`), then the
+            // multimappers (`:478-484`). STAR's default match type, 1MM_multi,
+            // is refused here, so `CB_samTagOut` always needs Exact or 1MM.
+            if params.solo_type == SoloType::CbSamTagOut
+                && !matches!(params.solo_cb_match_wl_type.as_str(), "Exact" | "1MM")
+            {
+                return Err(command.error(
+                    ErrorKind::InvalidValue,
+                    format!(
+                        "EXITING because of fatal PARAMETERS error: --soloCBmatchWLtype {} \
+                         does not work with --soloType CB_samTagOut\n\
+                         SOLUTION: use allowed option: use --soloCBmatchWLtype Exact (exact \
+                         matches only) OR 1MM (one match with 1 mismatched base)",
+                        params.solo_cb_match_wl_type
+                    ),
+                ));
+            }
+            // CB / UB SAM tags (ParametersSolo.cpp:403-435). `CB_samTagOut`
+            // corrects the barcode as the read is processed, so it needs neither
+            // a sorted BAM nor a gene feature, but it has no UMI collapsing,
+            // hence no UB.
+            let cb_ub = params
+                .out_sam_attributes
+                .intersects(SamAttributes::CB | SamAttributes::UB);
+            if params.solo_type == SoloType::CbSamTagOut {
+                if params.out_sam_attributes.contains(SamAttributes::UB) {
+                    return Err(command.error(
+                        ErrorKind::InvalidValue,
+                        "EXITING because of fatal PARAMETERS error: UB attribute (corrected UMI) \
+                         in --outSAMattributes cannot be used with --soloType CB_samTagOut \n\
+                         SOLUTION: instead, use UR (uncorrected UMI) in --outSAMattributes",
+                    ));
+                }
+            } else if cb_ub {
+                if !params.bam_sorted_output() {
+                    return Err(command.error(
+                        ErrorKind::InvalidValue,
+                        "EXITING because of fatal PARAMETERS error: CB and/or UB attributes in \
+                         --outSAMattributes can only be output in the sorted BAM file.\n\
+                         SOLUTION: re-run STAR with --outSAMtype BAM SortedByCoordinate ...",
+                    ));
+                }
+                // STAR fills readInfo from the FIRST feature on the --soloFeatures
+                // list, which therefore has to be a gene-level one.
+                let first_feature = params.solo_features.first().map(String::as_str);
+                if !matches!(
+                    first_feature,
+                    Some("Gene" | "GeneFull" | "GeneFull_Ex50pAS" | "GeneFull_ExonOverIntron")
+                ) {
+                    return Err(command.error(
+                        ErrorKind::InvalidValue,
+                        "EXITING because of fatal PARAMETERS error: CB and/or UB attributes in \
+                         --outSAMattributes require --soloFeatures Gene OR/AND GeneFull OR/AND \
+                         GeneFull_Ex50pAS.\n\
+                         SOLUTION: re-run STAR adding Gene AND/OR GeneFull OR/AND GeneFull_Ex50pAS \
+                         OR/AND GeneFull_ExonOverIntron to --soloFeatures",
+                    ));
+                }
+            }
+            // `CB_samTagOut` has no counting to spread multi-gene reads over
+            // (`ParametersSolo.cpp:480-483`).
+            if params.solo_type == SoloType::CbSamTagOut
+                && params.solo_multi_mappers.iter().any(|m| m != "Unique")
+            {
+                return Err(command.error(
+                    ErrorKind::InvalidValue,
+                    "EXITING because of fatal PARAMETERS error: multimapping options do not \
+                     work for --soloType CB_samTagOut\n\
+                     SOLUTION: use default option --soloMultiMappers Unique",
+                ));
+            }
             // soloMultiMappers values.
             for m in &params.solo_multi_mappers {
                 if !matches!(
@@ -2064,6 +2526,8 @@ impl Parameters {
             }
             // Gene-level features need a gene model (SJ does not), from
             // --sjdbGTFfile or the index tables; checked when the index is loaded.
+            // `CB_samTagOut` counts nothing (`Solo.cpp:13`: no SoloFeature is
+            // even constructed), so it needs no gene model.
             // CB length / UMI length sanity.
             if params.solo_type == SoloType::CbUmiSimple
                 && (params.solo_cb_len == 0 || params.solo_umi_len == 0)
@@ -2157,19 +2621,6 @@ impl Parameters {
                      per cluster of cells, since one cell has too few UMIs to resolve isoforms",
                 ));
             }
-            // Validate --clipAdapterType.
-            if !matches!(
-                params.clip_adapter_type.as_str(),
-                "Hamming" | "CellRanger4" | "None"
-            ) {
-                return Err(command.error(
-                    ErrorKind::InvalidValue,
-                    format!(
-                        "unknown --clipAdapterType '{}'; expected Hamming, CellRanger4, or None",
-                        params.clip_adapter_type
-                    ),
-                ));
-            }
             // Validate --soloStrand.
             if params
                 .solo_strand
@@ -2242,8 +2693,19 @@ impl Parameters {
         if params.run_mode() == RunMode::AlignReads
             && params.out_sam_type.format != OutSamFormat::Bam
         {
+            // `sF` is tested through the `sS` flag (`:235`), so it never fails on
+            // its own, and `gx`/`gn` are not tested at all.
             for (attr, name) in [
                 (SamAttributes::CH, "ch"),
+                (SamAttributes::CR, "CR"),
+                (SamAttributes::CY, "CY"),
+                (SamAttributes::UR, "UR"),
+                (SamAttributes::UY, "UY"),
+                (SamAttributes::CB, "CB"),
+                (SamAttributes::UB, "UB"),
+                (SamAttributes::SM, "sM"),
+                (SamAttributes::SS, "sS"),
+                (SamAttributes::SQ, "sQ"),
                 (SamAttributes::VG, "vG"),
                 (SamAttributes::VA, "vA"),
                 (SamAttributes::VW, "vW"),
@@ -2254,9 +2716,33 @@ impl Parameters {
                     return Err(command.error(
                         ErrorKind::InvalidValue,
                         format!(
-                            "--outSAMattributes contains {name} tag, which requires BAM output. \
-                             Re-run with --outSAMtype BAM Unsorted (and/or SortedByCoordinate), \
-                             or without the {name} tag in --outSAMattributes"
+                            "EXITING because of fatal PARAMETER error: --outSAMattributes contains \
+                             {name} tag, which requires BAM output.\n\
+                             SOLUTION: re-run STAR with --outSAMtype BAM Unsorted (and/or) \
+                             SortedByCoordinate option, or without {name} tag in --outSAMattributes"
+                        ),
+                    ));
+                }
+            }
+            // STAR has no such check for `gx`, `gn` and `sF`, but its SAM writer
+            // has no case for them either (`ReadAlign_outputTranscriptSAM.cpp`),
+            // so the run dies at the first mapped read with "unknown/unimplemented
+            // SAM atrribute (tag)". Refused here instead, before any work; with
+            // `--outSAMtype None` there is no SAM record to stop at.
+            let sam_text = params.out_sam_type.format == OutSamFormat::Sam;
+            for (attr, name) in [
+                (SamAttributes::GXM, "gx"),
+                (SamAttributes::GNM, "gn"),
+                (SamAttributes::SF, "sF"),
+            ] {
+                if sam_text && params.out_sam_attributes.contains(attr) {
+                    return Err(command.error(
+                        ErrorKind::InvalidValue,
+                        format!(
+                            "--outSAMattributes contains {name} tag, which can only be written \
+                             to BAM output (STAR stops at the first SAM record with it). Re-run \
+                             with --outSAMtype BAM Unsorted (and/or) SortedByCoordinate, or \
+                             without {name} tag in --outSAMattributes"
                         ),
                     ));
                 }
@@ -2281,9 +2767,49 @@ impl Parameters {
         self.quant_mode.iter().any(|m| m == "GeneCounts")
     }
 
+    /// Returns true if `--quantGeneCoverage Yes` (rustar-aligner extension:
+    /// per-gene exonic coverage for the DegNorm merge) was requested.
+    pub fn quant_gene_coverage(&self) -> bool {
+        self.quant_gene_coverage == "Yes"
+    }
+
+    /// Sample id recorded in `GeneCoverage.out.bin`: `--degNormSampleId` when
+    /// set, otherwise the basename of `--outFileNamePrefix`, otherwise
+    /// `sample`.
+    pub fn deg_norm_sample_id_or_default(&self) -> String {
+        if !self.deg_norm_sample_id.is_empty() {
+            return self.deg_norm_sample_id.clone();
+        }
+        let trimmed = self.out_file_name_prefix.trim_end_matches('/');
+        let base = trimmed.rsplit('/').next().unwrap_or("");
+        let base = base.trim_end_matches(['.', '_']);
+        if base.is_empty() {
+            "sample".to_string()
+        } else {
+            base.to_string()
+        }
+    }
+
     /// Returns true if `--quantMode TranscriptomeSAM` was requested.
     pub fn quant_transcriptome_sam(&self) -> bool {
         self.quant_mode.iter().any(|m| m == "TranscriptomeSAM")
+    }
+
+    /// `--soloCellRangerSummary Yes` (rustar-aligner extension).
+    pub fn solo_cellranger_summary(&self) -> bool {
+        self.solo_cellranger_summary == "Yes"
+    }
+
+    /// Returns true if `--quantGeneSplicing Yes` (rustar-aligner extension:
+    /// bulk spliced / unspliced / ambiguous gene counts) was requested.
+    pub fn quant_gene_splicing(&self) -> bool {
+        self.quant_gene_splicing == "Yes"
+    }
+
+    /// Returns true if `--outSAMsplicingStatus Yes` (rustar-aligner extension:
+    /// `sp:A` splicing-status tag on genomic records) was requested.
+    pub fn out_sam_splicing_status(&self) -> bool {
+        self.out_sam_splicing_status == "Yes"
     }
 
     /// True when a single-cell run is requested (`--soloType` != None).
@@ -2294,15 +2820,18 @@ impl Parameters {
     /// Path to the cDNA (transcript) read file. For solo runs this is the
     /// FIRST `--readFilesIn` file (STAR convention: `cDNA_read barcode_read`).
     /// Returns `None` if no read files are configured.
-    pub fn cdna_read_file(&self) -> Option<&PathBuf> {
-        self.read_files_in.first()
+    pub fn cdna_read_file(&self) -> Option<&[PathBuf]> {
+        self.read_files_names.first().map(Vec::as_slice)
     }
 
-    /// Path to the barcode (CB+UMI) read file — the SECOND `--readFilesIn`
-    /// file when solo is enabled. `None` if absent.
-    pub fn barcode_read_file(&self) -> Option<&PathBuf> {
-        if self.solo_enabled() {
-            self.read_files_in.get(1)
+    /// Files of the barcode (CB+UMI) read: the LAST `--readFilesIn` entry
+    /// when solo is enabled (`cDNA_read [cDNA_read2] barcode_read`,
+    /// `ParametersSolo.cpp:130-131`). `None` if absent, or when the barcode
+    /// sits on mate 1 instead.
+    pub fn barcode_read_file(&self) -> Option<&[PathBuf]> {
+        if self.solo_enabled() && !self.solo_barcode_on_mate1() && self.read_files_names.len() >= 2
+        {
+            self.read_files_names.last().map(Vec::as_slice)
         } else {
             None
         }
@@ -2314,10 +2843,17 @@ impl Parameters {
         self.solo_enabled() && self.solo_barcode_mate == 1
     }
 
+    /// True when the solo run aligns a cDNA mate PAIR: either the barcode is on
+    /// mate 1 (`--soloBarcodeMate 1`, two files) or a third `--readFilesIn` file
+    /// carries the barcode read (STAR's `cDNA_read1 cDNA_read2 barcode_read`).
+    pub fn solo_paired_cdna(&self) -> bool {
+        self.solo_barcode_on_mate1() || (self.solo_enabled() && self.read_files_in.len() == 3)
+    }
+
     /// The two cDNA mate files (mate 1, mate 2) for a `--soloBarcodeMate 1` run.
-    pub fn solo_cdna_mate_files(&self) -> Option<(&PathBuf, &PathBuf)> {
-        match (self.read_files_in.first(), self.read_files_in.get(1)) {
-            (Some(m1), Some(m2)) => Some((m1, m2)),
+    pub fn solo_cdna_mate_files(&self) -> Option<(&[PathBuf], &[PathBuf])> {
+        match (self.read_files_names.first(), self.read_files_names.get(1)) {
+            (Some(m1), Some(m2)) => Some((m1.as_slice(), m2.as_slice())),
             _ => None,
         }
     }
@@ -2390,6 +2926,169 @@ mod tests {
         let mut full = vec!["rustar-aligner"];
         full.extend_from_slice(args);
         Parameters::try_parse_from(&full)
+    }
+
+    #[test]
+    fn gene_coverage_is_its_own_flag() {
+        let p = try_parse(&["--readFilesIn", "r.fq", "--quantGeneCoverage", "Yes"]).unwrap();
+        assert!(p.quant_gene_coverage());
+        assert!(!p.quant_gene_counts());
+        assert!(
+            !try_parse(&["--readFilesIn", "r.fq"])
+                .unwrap()
+                .quant_gene_coverage()
+        );
+        // Not a value of STAR's --quantMode.
+        assert!(try_parse(&["--readFilesIn", "r.fq", "--quantMode", "GeneCoverage"]).is_err());
+        assert!(try_parse(&["--readFilesIn", "r.fq", "--quantGeneCoverage", "yes"]).is_err());
+    }
+
+    #[test]
+    fn deg_norm_sample_id_falls_back_to_output_prefix() {
+        let p = try_parse(&[
+            "--readFilesIn",
+            "r.fq",
+            "--outFileNamePrefix",
+            "out/sampleA_",
+        ])
+        .unwrap();
+        assert_eq!(p.deg_norm_sample_id_or_default(), "sampleA");
+        let p = try_parse(&[
+            "--readFilesIn",
+            "r.fq",
+            "--outFileNamePrefix",
+            "out/sampleA_",
+            "--degNormSampleId",
+            "explicit",
+        ])
+        .unwrap();
+        assert_eq!(p.deg_norm_sample_id_or_default(), "explicit");
+    }
+
+    /// `--clipAdapterType` as STAR (`ParametersClip_initialize.cpp`): only
+    /// Hamming and CellRanger4, and CellRanger4 neither with a 3' adapter nor
+    /// with two mates.
+    #[test]
+    fn clip_adapter_type_follows_star() {
+        assert!(try_parse(&["--readFilesIn", "r.fq", "--clipAdapterType", "CellRanger4"]).is_ok());
+        assert!(try_parse(&["--readFilesIn", "r.fq", "--clipAdapterType", "None"]).is_err());
+        assert!(
+            try_parse(&[
+                "--readFilesIn",
+                "r.fq",
+                "--clipAdapterType",
+                "CellRanger4",
+                "--clip3pAdapterSeq",
+                "AAAA"
+            ])
+            .is_err()
+        );
+        let e = try_parse(&[
+            "--readFilesIn",
+            "r1.fq",
+            "r2.fq",
+            "--clipAdapterType",
+            "CellRanger4",
+        ])
+        .unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("--clip5pAdapterSeq has to contain 2 values")
+        );
+    }
+
+    #[test]
+    fn degnorm_merge_parses_and_validates() {
+        let p = try_parse(&["--degNormCoverageFiles", "a.bin", "b.bin"]).unwrap();
+        assert_eq!(p.deg_norm_coverage_files.len(), 2);
+        assert_eq!(p.deg_norm_iter, 5);
+        assert_eq!(p.deg_norm_nmf_iter, 100);
+        assert_eq!(p.deg_norm_bins, 20);
+        assert_eq!(p.deg_norm_min_high_coverage, 50);
+        assert_eq!(p.deg_norm_downsample_rate, 1);
+    }
+
+    #[test]
+    fn degnorm_merge_needs_two_files_and_no_other_run() {
+        assert!(try_parse(&["--degNormCoverageFiles", "a.bin"]).is_err());
+        assert!(
+            try_parse(&[
+                "--degNormCoverageFiles",
+                "a.bin",
+                "b.bin",
+                "--readFilesIn",
+                "r.fq"
+            ])
+            .is_err()
+        );
+        assert!(
+            try_parse(&[
+                "--degNormCoverageFiles",
+                "a.bin",
+                "b.bin",
+                "--runMode",
+                "genomeGenerate"
+            ])
+            .is_err()
+        );
+        // Not a value of STAR's --runMode.
+        assert!(try_parse(&["--runMode", "degNorm"]).is_err());
+    }
+
+    #[test]
+    fn read_files_comma_lists_and_prefix() {
+        let p = try_parse(&[
+            "--readFilesIn",
+            "a1.fq,b1.fq",
+            "a2.fq,b2.fq",
+            "--readFilesPrefix",
+            "dir_",
+        ])
+        .unwrap();
+        assert_eq!(p.read_files_n(), 2);
+        assert_eq!(
+            p.read_files_names,
+            vec![
+                vec![PathBuf::from("dir_a1.fq"), PathBuf::from("dir_b1.fq")],
+                vec![PathBuf::from("dir_a2.fq"), PathBuf::from("dir_b2.fq")],
+            ]
+        );
+        // Trailing comma is dropped.
+        let p = try_parse(&["--readFilesIn", "a.fq,b.fq,"]).unwrap();
+        assert_eq!(p.mate_files(0).len(), 2);
+    }
+
+    #[test]
+    fn read_files_mate_count_mismatch_is_error() {
+        let e = try_parse(&["--readFilesIn", "a1.fq,b1.fq", "a2.fq"]).unwrap_err();
+        assert!(e.to_string().contains("number of input files for mate2"));
+    }
+
+    #[test]
+    fn rg_line_count_must_match_file_count() {
+        let p = try_parse(&[
+            "--readFilesIn",
+            "a.fq,b.fq",
+            "--outSAMattrRGline",
+            "ID:x",
+            ",",
+            "ID:y",
+        ])
+        .unwrap();
+        assert_eq!(p.rg_ids().unwrap(), vec!["x", "y"]);
+        let p = try_parse(&["--readFilesIn", "a.fq,b.fq", "--outSAMattrRGline", "ID:x"]).unwrap();
+        assert_eq!(p.rg_ids().unwrap(), vec!["x", "x"]);
+        assert!(
+            try_parse(&[
+                "--readFilesIn",
+                "a.fq,b.fq,c.fq",
+                "--outSAMattrRGline",
+                "ID:x",
+                ",",
+                "ID:y",
+            ])
+            .is_err()
+        );
     }
 
     #[test]
@@ -3004,8 +3703,7 @@ mod tests {
     fn rg_line_multi() {
         let p = try_parse(&[
             "--readFilesIn",
-            "r1.fq",
-            "r2.fq",
+            "r1.fq,r2.fq",
             "--outSAMattrRGline",
             "ID:a",
             "SM:a",
@@ -3026,8 +3724,7 @@ mod tests {
     fn rg_line_single_replicates_for_multi_file() {
         let p = try_parse(&[
             "--readFilesIn",
-            "r1.fq",
-            "r2.fq",
+            "r1.fq,r2.fq",
             "--outSAMattrRGline",
             "ID:foo",
         ])
@@ -3057,7 +3754,9 @@ mod tests {
             "ID:b",
         ])
         .unwrap_err();
-        assert!(err.to_string().contains("does not match"));
+        assert!(err.to_string().contains(
+            "number of input read files: 1 does not agree with number of read group RG entries: 2"
+        ));
     }
 
     #[test]
@@ -3101,6 +3800,54 @@ mod tests {
         );
         assert!(try_parse(&["--readFilesIn", "r.fq", "--quantMode", "-"]).is_ok());
         assert!(try_parse(&["--readFilesIn", "r.fq", "--quantMode", "TranscriptomeSAM"]).is_ok());
+    }
+
+    #[test]
+    fn splicing_status_tag_is_opt_in() {
+        let p = try_parse(&[
+            "--readFilesIn",
+            "r.fq",
+            "--outSAMtype",
+            "BAM",
+            "Unsorted",
+            "--outSAMattributes",
+            "All",
+        ])
+        .unwrap();
+        assert!(!p.out_sam_splicing_status());
+        let p = try_parse(&["--readFilesIn", "r.fq", "--outSAMsplicingStatus", "Yes"]).unwrap();
+        assert!(p.out_sam_splicing_status());
+        assert!(p.out_sam_attributes.contains(SamAttributes::NH));
+        // Not a value of STAR's --outSAMattributes.
+        assert!(
+            try_parse(&[
+                "--readFilesIn",
+                "r.fq",
+                "--outSAMattributes",
+                "Standard",
+                "sp"
+            ])
+            .is_err()
+        );
+        assert!(try_parse(&["--readFilesIn", "r.fq", "--outSAMsplicingStatus", "yes"]).is_err());
+    }
+
+    #[test]
+    fn quant_gene_splicing_is_opt_in() {
+        let p = try_parse(&["--readFilesIn", "r.fq", "--quantMode", "TranscriptomeSAM"]).unwrap();
+        assert!(!p.quant_gene_splicing());
+        let p = try_parse(&[
+            "--readFilesIn",
+            "r.fq",
+            "--quantMode",
+            "TranscriptomeSAM",
+            "--quantGeneSplicing",
+            "Yes",
+        ])
+        .unwrap();
+        assert!(p.quant_gene_splicing());
+        assert!(p.quant_transcriptome_sam());
+        assert!(try_parse(&["--readFilesIn", "r.fq", "--quantGeneSplicing", "1"]).is_err());
     }
 
     #[test]
@@ -3349,6 +4096,192 @@ mod tests {
         );
     }
 
+    /// The STARsolo barcode tags parse into their own flags
+    /// (`Parameters_samAttributes.cpp:111-165`).
+    #[test]
+    fn solo_sam_attributes_parse() {
+        let p = try_parse(&[
+            "--readFilesIn",
+            "r.fq",
+            "--outSAMtype",
+            "BAM",
+            "Unsorted",
+            "--outSAMattributes",
+            "NH",
+            "HI",
+            "CR",
+            "CY",
+            "UR",
+            "UY",
+            "sM",
+            "sS",
+            "sQ",
+            "GX",
+            "GN",
+        ])
+        .unwrap();
+        let a = p.out_sam_attributes;
+        for flag in [
+            SamAttributes::CR,
+            SamAttributes::CY,
+            SamAttributes::UR,
+            SamAttributes::UY,
+            SamAttributes::SM,
+            SamAttributes::SS,
+            SamAttributes::SQ,
+            SamAttributes::GX,
+            SamAttributes::GN,
+        ] {
+            assert!(a.contains(flag), "missing {flag:?}");
+        }
+        // Not in the preset sets.
+        assert!(!SamAttributes::ALL.intersects(SamAttributes::SOLO_TAGS));
+        assert!(try_parse(&["--readFilesIn", "r.fq", "--outSAMattributes", "Cb"]).is_err());
+    }
+
+    /// `CB`/`UB` are filled when the sorted BAM is written, so STAR refuses them
+    /// with any other output type, and refuses `UB` outright for `CB_samTagOut`
+    /// (no UMI collapsing there). `ParametersSolo.cpp:403-435`.
+    #[test]
+    fn solo_attributes_require_bam_output() {
+        for tag in ["CR", "UR", "CB", "sM", "sS", "GX", "GN"] {
+            let err = try_parse(&["--readFilesIn", "r.fq", "--outSAMattributes", "NH", tag])
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("requires BAM output"), "{tag}: {err}");
+        }
+        // gx/gn are not in STAR's samAttrRequiresBAM list.
+        let unsorted = ["--outSAMtype", "BAM", "Unsorted"];
+        let mut args = vec!["--readFilesIn", "r.fq", "--outSAMattributes", "NH", "GX"];
+        args.extend_from_slice(&unsorted);
+        assert!(try_parse(&args).is_ok());
+    }
+
+    #[test]
+    fn cb_ub_attributes_require_a_sorted_bam_and_a_gene_feature() {
+        let solo = [
+            "--readFilesIn",
+            "cdna.fq",
+            "bc.fq",
+            "--soloType",
+            "CB_UMI_Simple",
+            "--sjdbGTFfile",
+            "genes.gtf",
+            "--soloCBwhitelist",
+            "wl.txt",
+        ];
+        let with = |extra: &[&str]| {
+            let mut v = solo.to_vec();
+            v.extend_from_slice(extra);
+            try_parse(&v)
+        };
+
+        let sorted = ["--outSAMtype", "BAM", "SortedByCoordinate"];
+        let mut ok = solo.to_vec();
+        ok.extend_from_slice(&sorted);
+        ok.extend_from_slice(&["--outSAMattributes", "NH", "CB", "UB"]);
+        assert!(try_parse(&ok).is_ok());
+
+        // SAM text and unsorted BAM: refused.
+        assert!(with(&["--outSAMattributes", "NH", "CB"]).is_err());
+        assert!(
+            with(&[
+                "--outSAMtype",
+                "BAM",
+                "Unsorted",
+                "--outSAMattributes",
+                "NH",
+                "UB"
+            ])
+            .is_err()
+        );
+
+        // `--outStd SAM` means nothing to a BAM run (`Parameters.cpp:668-669`
+        // reads it only under `--outSAMtype SAM`): the sorted BAM is still
+        // written, so CB is accepted.
+        let mut std_sam = solo.to_vec();
+        std_sam.extend_from_slice(&sorted);
+        std_sam.extend_from_slice(&["--outStd", "SAM", "--outSAMattributes", "NH", "CB"]);
+        assert!(try_parse(&std_sam).is_ok());
+
+        // Sorted BAM but a non-gene first feature: refused.
+        let mut sj_first = solo.to_vec();
+        sj_first.extend_from_slice(&sorted);
+        sj_first.extend_from_slice(&[
+            "--soloFeatures",
+            "SJ",
+            "Gene",
+            "--outSAMattributes",
+            "NH",
+            "CB",
+        ]);
+        assert!(try_parse(&sj_first).is_err());
+
+        // CB_samTagOut corrects the barcode inline: CB needs no sorted BAM, and
+        // UB does not exist at all. (Its only allowed match types are Exact and
+        // 1MM, so the 1MM_multi default has to be overridden.)
+        let tag_out = [
+            "--readFilesIn",
+            "cdna.fq",
+            "bc.fq",
+            "--soloType",
+            "CB_samTagOut",
+            "--soloCBwhitelist",
+            "wl.txt",
+            "--soloCBmatchWLtype",
+            "1MM",
+            "--outSAMtype",
+            "BAM",
+            "Unsorted",
+        ];
+        let mut cb_only = tag_out.to_vec();
+        cb_only.extend_from_slice(&["--outSAMattributes", "NH", "CB"]);
+        assert!(try_parse(&cb_only).is_ok());
+        let mut with_ub = tag_out.to_vec();
+        with_ub.extend_from_slice(&["--outSAMattributes", "NH", "UB"]);
+        assert!(try_parse(&with_ub).is_err());
+    }
+
+    /// Velocyto needs the Gene feature's readInfo, and STAR refuses it with
+    /// SmartSeq (`ParametersSolo.cpp:238-241`).
+    #[test]
+    fn velocyto_refusals() {
+        let base = |features: &[&'static str], solo_type: &'static str| {
+            let mut v = vec![
+                "--readFilesIn",
+                "cdna.fq",
+                "bc.fq",
+                "--soloType",
+                solo_type,
+                "--soloCBwhitelist",
+                "wl.txt",
+                "--soloFeatures",
+            ];
+            v.extend_from_slice(features);
+            v
+        };
+        assert!(try_parse(&base(&["Gene", "Velocyto"], "CB_UMI_Simple")).is_ok());
+        let err = try_parse(&base(&["GeneFull", "Velocyto"], "CB_UMI_Simple")).unwrap_err();
+        assert!(err.to_string().contains("requires Gene"), "{err}");
+        let mut smart_seq = base(&["Gene", "Velocyto"], "SmartSeq");
+        smart_seq.extend_from_slice(&["--readFilesManifest", "manifest.tsv"]);
+        let err = try_parse(&smart_seq).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("presently not compatible with --soloType SmartSeq"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn solo_cellranger_summary_is_yes_or_no() {
+        let p = try_parse(&["--readFilesIn", "r.fq"]).unwrap();
+        assert!(!p.solo_cellranger_summary());
+        let p = try_parse(&["--readFilesIn", "r.fq", "--soloCellRangerSummary", "Yes"]).unwrap();
+        assert!(p.solo_cellranger_summary());
+        assert!(try_parse(&["--readFilesIn", "r.fq", "--soloCellRangerSummary", "yes"]).is_err());
+    }
+
     #[test]
     fn out_sam_order_accepts_star_values_rejects_others() {
         assert!(try_parse(&["--readFilesIn", "r.fq", "--outSAMorder", "Paired"]).is_ok());
@@ -3421,5 +4354,37 @@ mod tests {
         .unwrap();
         assert_eq!(p.out_sam_strand_field, "None");
         assert!(!p.out_sam_attributes.contains(SamAttributes::XS));
+    }
+
+    #[test]
+    fn solo_cb_type_string_is_refused_rather_than_mispacked() {
+        let base = [
+            "--readFilesIn",
+            "cdna.fq",
+            "bc.fq",
+            "--soloType",
+            "CB_UMI_Simple",
+            "--soloCBwhitelist",
+            "wl.txt",
+            "--sjdbGTFfile",
+            "genes.gtf",
+            "--soloCBstart",
+            "1",
+            "--soloCBlen",
+            "16",
+            "--soloUMIstart",
+            "17",
+            "--soloUMIlen",
+            "10",
+        ];
+        let with = |extra: &[&str]| {
+            let mut a = base.to_vec();
+            a.extend_from_slice(extra);
+            try_parse(&a)
+        };
+        assert!(with(&["--soloCBtype", "Sequence"]).is_ok());
+        // `String` needs a whitelist representation this does not have; packing
+        // a non-ACGT barcode into 2 bits per base would produce nonsense.
+        assert!(with(&["--soloCBtype", "String"]).is_err());
     }
 }
