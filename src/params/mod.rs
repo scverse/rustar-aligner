@@ -471,7 +471,9 @@ pub struct Parameters {
     // ── Run ─────────────────────────────────────────────────────────────
     /// Run mode, plus its arguments. `--runMode soloCellFiltering` takes two
     /// more tokens: the raw count-matrix directory and the output prefix
-    /// (STAR `SoloFeature_loadRawMatrix.cpp`).
+    /// (STAR `SoloFeature_loadRawMatrix.cpp`), or a `--soloOutputFormat
+    /// scverse` store and the name of the `obsm/stats_*` column to write the
+    /// new cell call into.
     #[arg(long = "runMode", num_args = 1.., default_values_t = vec!["alignReads".to_string()])]
     pub run_mode_in: Vec<String>,
 
@@ -1457,6 +1459,16 @@ pub struct Parameters {
     #[arg(long = "soloOutGzip", default_value = "no")]
     pub solo_out_gzip: String,
 
+    /// Container format for the solo count matrices (rustar extension beyond
+    /// STARsolo). `MTX` (default) is STARsolo's `raw/`+`filtered/` MatrixMarket
+    /// triplet. `scverse` writes one sharded scverse v3 MuData store,
+    /// `<soloOutFileNames[0]>/<matrix stem>.zarr`, holding every feature as a
+    /// layer of a `gex` modality plus a junction-indexed `sj` modality — cells ×
+    /// features (AnnData's obs × var orientation, the transpose of `.mtx`).
+    /// One format per run: the two writers each consume the count records.
+    #[arg(long = "soloOutputFormat", default_value = "MTX")]
+    pub solo_output_format: String,
+
     /// Strand of the read relative to the gene for counting: Forward, Reverse, Unstranded.
     #[arg(long = "soloStrand", default_value = "Forward")]
     pub solo_strand: String,
@@ -1841,7 +1853,9 @@ impl Parameters {
             return Err(command.error(
                 ErrorKind::WrongNumberOfValues,
                 "--runMode soloCellFiltering needs the raw count-matrix directory and the \
-                 output prefix: --runMode soloCellFiltering /path/to/raw/ /path/to/out/prefix",
+                 output prefix (--runMode soloCellFiltering /path/to/raw/ /path/to/out/prefix), \
+                 or a scverse store and a column name \
+                 (--runMode soloCellFiltering /path/to/matrix.zarr is_cell_new)",
             ));
         }
 
@@ -2521,6 +2535,26 @@ impl Parameters {
                         format!(
                             "unsupported --soloMultiMappers '{m}'; expected Unique, Uniform, Rescue, PropUnique, or EM"
                         ),
+                    ));
+                }
+            }
+            // soloOutputFormat value (and whether this build has the backend).
+            let f = &params.solo_output_format;
+            match crate::solo::OutputFormat::parse(f) {
+                Some(fmt) if fmt.is_available() => {}
+                Some(fmt) => {
+                    return Err(command.error(
+                        ErrorKind::InvalidValue,
+                        format!(
+                            "--soloOutputFormat {f} needs the `{}` cargo feature, which this binary was built without",
+                            fmt.cargo_feature(),
+                        ),
+                    ));
+                }
+                None => {
+                    return Err(command.error(
+                        ErrorKind::InvalidValue,
+                        format!("unsupported --soloOutputFormat '{f}'; expected MTX or scverse"),
                     ));
                 }
             }

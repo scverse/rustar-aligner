@@ -9,20 +9,24 @@
 //! The barcode read is the SECOND `--readFilesIn` file (STAR convention:
 //! `--readFilesIn cDNA_read barcode_read`). It is never aligned — only parsed.
 
+pub mod adata;
 pub mod cell_reads;
 pub mod count;
 pub mod gene;
 pub mod libcxx_rng;
+pub mod mtx_market;
 pub mod sgt;
 pub mod smartseq;
 pub mod transcript3p;
 pub mod whitelist;
 
-pub use count::{UmiDedup, UmiFiltering, write_barcode_stats, write_gene_matrix};
+pub use adata::OutputFormat;
+pub use count::{UmiDedup, UmiFiltering};
 pub use gene::{
     GeneAssignment, GeneModel, GeneSets, ReadClass, Region, SoloFeature, SoloStrand,
     assign_gene_se, classify_align, classify_read, gene_full_sets, velocyto_transcript_types,
 };
+pub use mtx_market::{write_barcode_stats, write_matrix_market};
 pub use whitelist::{
     BarcodeStats, CbCandidate, CbMatch, CbMatchType, CbWhitelist, UmiCheck, check_umi, pack_barcode,
 };

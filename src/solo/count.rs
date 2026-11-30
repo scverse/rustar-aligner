@@ -6,63 +6,19 @@
 //!      (STAR `SoloReadFeature_inputRecords.cpp`: weight = exactCount·10^(−q/10));
 //!   2. group reads by `(cell, gene)` and collapse UMIs per `--soloUMIdedup`
 //!      (STAR `SoloFeature_collapseUMIall.cpp`);
-//!   3. write `Solo.out/Gene/raw/{matrix.mtx, barcodes.tsv, features.tsv}` in
-//!      CellRanger-compatible MatrixMarket layout (features × barcodes, 1-based).
+//!   3. hand the per-cell counts to an output writer: [`crate::solo::mtx_market`]
+//!      (MatrixMarket) or [`crate::solo::adata`] (scverse).
 
 use crate::error::Error;
-use crate::solo::whitelist::CbWhitelist;
 use crate::solo::{SoloContext, SoloCountRecord};
+#[cfg(feature = "scverse-out")]
+use nalgebra_sparse::CsrMatrix;
 // FxHash (non-cryptographic) rather than std's SipHash: every map here is keyed
 // on packed integers (u64 UMIs, u32 gene/cell ids) on the per-cell UMI-dedup hot
 // path, where SipHash is ~3-5x slower and buys nothing. Output is unchanged —
 // results are sorted before emission, and FxHash is deterministic.
 use rustc_hash::FxHashMap as HashMap;
-use std::io::{BufRead, BufReader, Write as _};
-use std::path::{Path, PathBuf};
 use std::str::FromStr;
-
-/// Open a solo output file, gzipping it (and appending `.gz` to the name) when
-/// `gzip` is set. The body is written by the closure; the gzip stream is
-/// finished explicitly so the trailer is always flushed. Returns the path written.
-pub(crate) fn write_file<F>(path: &Path, gzip: bool, body: F) -> Result<PathBuf, Error>
-where
-    F: FnOnce(&mut dyn std::io::Write) -> Result<(), Error>,
-{
-    let final_path = if gzip {
-        let mut s = path.as_os_str().to_owned();
-        s.push(".gz");
-        PathBuf::from(s)
-    } else {
-        path.to_path_buf()
-    };
-    let file = std::fs::File::create(&final_path).map_err(|e| Error::io(e, &final_path))?;
-    if gzip {
-        // libdeflate compresses a whole buffer at once (no streaming API), so the
-        // body is collected then gzip-compressed in one shot — markedly faster
-        // than streaming flate2 at the same ratio. Matrix/barcode bodies are tens
-        // of MB, which fits comfortably in memory.
-        let mut buf: Vec<u8> = Vec::new();
-        body(&mut buf)?;
-        let lvl = libdeflater::CompressionLvl::new(6).unwrap_or_default();
-        let mut comp = libdeflater::Compressor::new(lvl);
-        let mut out = vec![0u8; comp.gzip_compress_bound(buf.len())];
-        let n = comp.gzip_compress(&buf, &mut out).map_err(|e| {
-            Error::io(
-                std::io::Error::other(format!("libdeflate gzip: {e:?}")),
-                &final_path,
-            )
-        })?;
-        let mut w = std::io::BufWriter::new(file);
-        w.write_all(&out[..n])
-            .map_err(|e| Error::io(e, &final_path))?;
-        w.flush().map_err(|e| Error::io(e, &final_path))?;
-    } else {
-        let mut w = std::io::BufWriter::new(file);
-        body(&mut w)?;
-        w.flush().map_err(|e| Error::io(e, &final_path))?;
-    }
-    Ok(final_path)
-}
 
 // ---------------------------------------------------------------------------
 // UMI deduplication
@@ -449,24 +405,6 @@ pub(crate) fn cb_passes_one_exact(one_exact: bool, exact_counts: &[u64], cb: u32
 // Matrix assembly + output
 // ---------------------------------------------------------------------------
 
-/// Build and stream the raw count matrix to `matrix_path` in one per-cell pass,
-/// returning the number of non-zero entries written.
-///
-/// Mirrors STAR's `SoloFeature_collapseUMIall.cpp`: the flat record list is
-/// sorted by cell barcode so each cell's reads are contiguous, then **one cell
-/// is processed at a time** (Step 1 — peak build memory is a single cell's
-/// `umi → gene` maps, not a global `cell → umi → gene` nest over all records).
-///
-/// Step 2 (streaming output): each cell's `gene → count` entries are written
-/// straight to a temporary MatrixMarket body as they are produced — the global
-/// `cell → (gene → count)` map is never materialized. `nnz` is counted on the
-/// fly; the final `matrix.mtx` is the header (`rows cols nnz`) followed by the
-/// temp body (the BySJout temp-file pattern). So matrix-output memory is bounded
-/// by one cell regardless of how many cells the raw whitelist matrix spans.
-///
-/// Records are sorted by cb (ascending column), and each cell's genes are
-/// emitted ascending, so entries come out in the same order as before.
-#[allow(clippy::too_many_arguments)]
 /// Per-cell summary collected while streaming the matrix: the whitelist barcode
 /// index, reads (records before UMI dedup), UMIs (deduped column sum), and genes
 /// detected (nonzero entries).
@@ -478,11 +416,64 @@ pub struct CellStat {
     pub n_genes: u32,
 }
 
-/// What `build_matrix_body` returns alongside the temp matrix body.
-pub struct MatrixStats {
-    pub nnz: usize,
-    /// One entry per barcode that received ≥1 UMI (the raw, unfiltered set).
-    pub cells: Vec<CellStat>,
+/// One cell's deduplicated counts: the whitelist barcode index, the reads that
+/// went in (before UMI collapse), and the gene-ascending `(feature, count)`
+/// entries that came out.
+#[derive(Clone)]
+pub struct CellCounts {
+    pub cb: u32,
+    pub n_reads: u64,
+    pub entries: Vec<(u32, u64)>,
+}
+
+impl CellCounts {
+    pub(crate) fn stat(&self) -> CellStat {
+        CellStat {
+            cb: self.cb,
+            n_reads: self.n_reads,
+            n_umis: self.entries.iter().map(|&(_, c)| c).sum(),
+            n_genes: self.entries.len() as u32,
+        }
+    }
+}
+
+/// The `--soloUMI*` knobs that drive UMI collapse, resolved once per run.
+#[derive(Clone, Copy)]
+pub(crate) struct CountOptions {
+    pub method: UmiDedup,
+    pub filtering: UmiFiltering,
+    pub umi_len: usize,
+    /// `*_pseudocounts` CB-match types add 1 to the 1MM_multi posterior prior.
+    pub pseudocount: f64,
+}
+
+impl CountOptions {
+    pub(crate) fn from_params(params: &crate::params::Parameters) -> Self {
+        Self {
+            method: params
+                .solo_umi_dedup
+                .first()
+                .map_or("1MM_All", String::as_str)
+                .parse()
+                .unwrap_or(UmiDedup::OneMmAll),
+            filtering: params
+                .solo_umi_filtering
+                .first()
+                .map_or("-", String::as_str)
+                .parse()
+                .unwrap_or(UmiFiltering::None),
+            umi_len: params.solo_umi_len as usize,
+            pseudocount: f64::from(u8::from(
+                params.solo_cb_match_wl_type.contains("pseudocounts"),
+            )),
+        }
+    }
+}
+
+/// What collapsing one feature's records kept and dropped, for its
+/// `Features.stats` (STAR's `inputRecords` / `collapseUMIall` figures).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct DedupStats {
     /// Counted unique-gene reads, all barcodes (STAR's `nReadPerCBunique`
     /// summed: `yessubWLmatch_UniqueFeature`).
     pub unique_reads: u64,
@@ -492,91 +483,93 @@ pub struct MatrixStats {
     pub dropped_posterior: u64,
 }
 
-/// Stream the per-cell deduplicated counts into a plain temporary MatrixMarket
-/// *body* (`gene+1 cb+1 count`, barcode-ascending) and collect per-cell stats.
-/// The body is finalized into `raw/` (and optionally `filtered/`) by the caller,
-/// which lets the raw + filtered matrices share one streaming pass.
-#[allow(clippy::too_many_arguments)]
-fn build_matrix_body(
+impl DedupStats {
+    /// Add the counting-stage figures to the per-read ones `process_read`
+    /// already tallied. `multi` is `(counted, dropped)` gene-ambiguous reads
+    /// from [`multi_gene_records`]; `cells` the feature's per-barcode stats.
+    pub(crate) fn record(
+        &self,
+        st: &crate::solo::FeatureStats,
+        multi: (u64, u64),
+        cells: &[CellStat],
+    ) {
+        use crate::solo::FeatureStats as F;
+        let (multi_counted, multi_dropped) = multi;
+        st.add(
+            F::NO_MM_TO_WL_WITHOUT_EXACT,
+            self.dropped_one_exact + multi_dropped,
+        );
+        st.add(F::NO_TOO_MANY_WL_MATCHES, self.dropped_posterior);
+        st.add(F::YES_WL_MATCH, self.unique_reads + multi_counted);
+        st.add(F::YES_SUB_WL_MATCH_UNIQUE_FEATURE, self.unique_reads);
+        st.add(F::YES_UMIS, cells.iter().map(|c| c.n_umis).sum());
+        st.add(
+            F::YES_CELL_BARCODES,
+            cells.iter().filter(|c| c.n_genes > 0).count() as u64,
+        );
+    }
+}
+
+/// Deduplicate one feature's records into per-cell counts, cb-ascending (entries
+/// gene-ascending). Mirrors STAR's `SoloFeature_collapseUMIall.cpp`: `oneExact`
+/// drops are applied, resolved 1MM_multi barcodes are folded in, the flat
+/// record list is sorted by cell barcode so each cell's reads are contiguous,
+/// then each cell is collapsed independently (peak memory is one cell's
+/// `umi → gene` maps, not a global nest over all records). Consumes the
+/// recorder's records.
+///
+/// `read_info_slot` is the feature's readInfo, if it keeps one (the first
+/// feature for the CB/UB tags, Gene for Velocyto; `ParametersSolo.cpp:418-436`).
+pub(crate) fn dedup_cells(
     ctx: &SoloContext,
     recorder: &crate::solo::SoloRecorder,
-    method: UmiDedup,
-    filtering: UmiFiltering,
-    umi_len: usize,
-    pseudocount: f64,
-    dir: &Path,
+    opts: &CountOptions,
     read_info_slot: Option<&std::sync::Mutex<Vec<crate::solo::ReadInfo>>>,
-) -> Result<(tempfile::NamedTempFile, MatrixStats), Error> {
+) -> (Vec<CellCounts>, DedupStats) {
+    let &CountOptions {
+        method,
+        filtering,
+        umi_len,
+        pseudocount,
+    } = opts;
+    let mut stats = DedupStats::default();
+
+    // Move records out of the recorder; fold in resolved 1MM_multi cells.
+    let mut records = std::mem::take(&mut *recorder.records.lock().unwrap());
+    let exact_counts = ctx.whitelist.exact_count_snapshot();
+    // `oneExact`: drop single-1MM corrections to a barcode never seen exactly.
+    let one_exact = ctx.match_type.one_exact();
+    let before = records.len();
+    records.retain(|r| cb_passes_one_exact(one_exact, &exact_counts, r.cb));
+    stats.dropped_one_exact = (before - records.len()) as u64;
+    let multi = std::mem::take(&mut *recorder.multi_records.lock().unwrap());
+    for m in &multi {
+        if let Some(cb) = resolve_multi_cb(&m.candidates, &exact_counts, pseudocount) {
+            records.push(SoloCountRecord {
+                cb,
+                umi: m.umi,
+                gene: m.gene,
+                read_index: m.read_index,
+            });
+        } else {
+            stats.dropped_posterior += 1;
+        }
+    }
+    drop(multi);
+    stats.unique_reads = records.len() as u64;
+
+    // Group each cell's reads together (parallel sort — the record vec is large).
+    use rayon::prelude::*;
+    records.par_sort_unstable_by_key(|r| r.cb);
+
+    // Per-cell dedup is independent across cells, so run it in parallel; the
+    // result stays CB-ascending, which is what both output formats expect.
     let record_read_info = read_info_slot.is_some();
-    let mut body_tmp = tempfile::Builder::new()
-        .prefix(".matrix_body")
-        .tempfile_in(dir)
-        .map_err(|e| Error::io(e, dir))?;
-    let mut nnz = 0usize;
-    let mut cell_stats: Vec<CellStat> = Vec::new();
-    let (unique_reads, dropped_one_exact);
-    let mut dropped_posterior = 0u64;
-
-    {
-        let mut body = std::io::BufWriter::new(body_tmp.as_file_mut());
-
-        // Move records out of the recorder; fold in resolved 1MM_multi cells.
-        let mut records = std::mem::take(&mut *recorder.records.lock().unwrap());
-        let exact_counts = ctx.whitelist.exact_count_snapshot();
-        // `oneExact`: drop single-1MM corrections to a barcode never seen exactly.
-        let one_exact = ctx.match_type.one_exact();
-        let before = records.len();
-        records.retain(|r| cb_passes_one_exact(one_exact, &exact_counts, r.cb));
-        dropped_one_exact = (before - records.len()) as u64;
-        let multi = std::mem::take(&mut *recorder.multi_records.lock().unwrap());
-        for m in &multi {
-            if let Some(cb) = resolve_multi_cb(&m.candidates, &exact_counts, pseudocount) {
-                records.push(SoloCountRecord {
-                    cb,
-                    umi: m.umi,
-                    gene: m.gene,
-                    read_index: m.read_index,
-                });
-            } else {
-                dropped_posterior += 1;
-            }
-        }
-        drop(multi);
-        unique_reads = records.len() as u64;
-
-        // Group each cell's reads together (parallel sort — the record vec is large).
-        use rayon::prelude::*;
-        records.par_sort_unstable_by_key(|r| r.cb);
-
-        // One contiguous [start, end) slice per CB.
-        let mut bounds: Vec<(usize, usize)> = Vec::new();
-        let mut i = 0;
-        while i < records.len() {
-            let cb = records[i].cb;
-            let mut j = i + 1;
-            while j < records.len() && records[j].cb == cb {
-                j += 1;
-            }
-            bounds.push((i, j));
-            i = j;
-        }
-
-        // Per-cell dedup + MatrixMarket formatting is independent across cells, so
-        // run it in parallel and emit the pre-formatted bodies sequentially in CB
-        // order. This keeps the matrix byte-identical to the serial version.
-        struct CellOut {
-            body: Vec<u8>,
-            stat: Option<CellStat>,
-            genes: Vec<u32>,
-            /// `(read index, readInfo entry)` for this cell's reads, when the
-            /// `CB`/`UB` SAM tags asked for STAR's readInfo.
-            read_info: Vec<(u32, crate::solo::ReadInfo)>,
-        }
-        let cell_outs: Vec<CellOut> = bounds
+    let per_cell: Vec<(CellCounts, Vec<(u32, crate::solo::ReadInfo)>)> =
+        cell_bounds(&records, |r| r.cb)
             .par_iter()
             .map(|&(i, j)| {
                 let cb = records[i].cb;
-
                 // umi → gene → read multiplicity, for this cell only.
                 let mut umi_genes: HashMap<u64, HashMap<u32, u32>> = HashMap::default();
                 for r in &records[i..j] {
@@ -587,11 +580,10 @@ fn build_matrix_body(
                         .or_insert(0) += 1;
                 }
 
-                // `MultiGeneUMI_CR` decides gene ownership on *corrected*
-                // UMIs, so it needs the correction to have happened first and
-                // cannot go through the shared filter-then-dedup path below.
-                let mut cell_entries: Vec<(u32, u64)> = if filtering == UmiFiltering::MultiGeneUmiCr
-                {
+                // `MultiGeneUMI_CR` decides gene ownership on *corrected* UMIs, so
+                // it needs the correction to have happened first and cannot go
+                // through the shared filter-then-dedup path below.
+                let mut entries: Vec<(u32, u64)> = if filtering == UmiFiltering::MultiGeneUmiCr {
                     multi_gene_umi_cr_counts(&umi_genes, umi_len)
                 } else {
                     // (gene → (umi → read_count)) after multi-gene UMI filtering.
@@ -602,17 +594,14 @@ fn build_matrix_body(
                         }
                     }
 
-                    // Collapse UMIs per gene, then emit gene-ascending.
-                    let mut entries: Vec<(u32, u64)> = Vec::with_capacity(gene_umis.len());
-                    for (&gene, umis) in &gene_umis {
-                        let count = dedup_count(umis, method, umi_len);
-                        if count > 0 {
-                            entries.push((gene, count));
-                        }
-                    }
-                    entries
+                    // Collapse UMIs per gene, then emit this cell's entries gene-ascending.
+                    gene_umis
+                        .iter()
+                        .map(|(&gene, umis)| (gene, dedup_count(umis, method, umi_len)))
+                        .filter(|&(_, c)| c > 0)
+                        .collect()
                 };
-                cell_entries.sort_unstable_by_key(|&(g, _)| g);
+                entries.sort_unstable_by_key(|&(g, _)| g);
 
                 // STAR's readInfo: every read counted for this cell records the
                 // cell it landed in and the UMI it collapsed onto
@@ -643,149 +632,102 @@ fn build_matrix_body(
                     }
                 }
 
-                let n_reads = (j - i) as u64;
-                let n_genes = cell_entries.len() as u32;
-                let mut n_umis = 0u64;
-                let mut cbody: Vec<u8> = Vec::new();
-                let mut genes: Vec<u32> = Vec::with_capacity(cell_entries.len());
-                for (g, c) in &cell_entries {
-                    n_umis += *c;
-                    genes.push(*g);
-                    let _ = writeln!(cbody, "{} {} {}", g + 1, cb + 1, c);
-                }
-                let stat = (n_umis > 0).then_some(CellStat {
-                    cb,
-                    n_reads,
-                    n_umis,
-                    n_genes,
-                });
-                CellOut {
-                    body: cbody,
-                    stat,
-                    genes,
+                (
+                    CellCounts {
+                        cb,
+                        n_reads: (j - i) as u64,
+                        entries,
+                    },
                     read_info,
-                }
+                )
             })
             .collect();
 
-        // Sequential merge: byte order preserved (CB-ascending, gene-ascending).
-        let mut info_guard = read_info_slot.map(|m| m.lock().unwrap());
+    if let Some(slot) = read_info_slot {
+        let mut info = slot.lock().unwrap();
         // No-feature reads keep the cell their barcode resolves to and their
         // raw UMI (`SoloReadFeature_inputRecords.cpp:35-65, 68-103`): the same
         // oneExact and 1MM_multi resolution as counted reads.
-        if let Some(info) = info_guard.as_mut() {
-            let no_feature = std::mem::take(&mut *recorder.no_feature.lock().unwrap());
-            let no_feature_multi = std::mem::take(&mut *recorder.no_feature_multi.lock().unwrap());
-            let resolved = no_feature
-                .into_iter()
-                .filter(|r| cb_passes_one_exact(one_exact, &exact_counts, r.cb))
-                .map(|r| (r.read_index, r.cb, r.umi))
-                .chain(no_feature_multi.into_iter().filter_map(|m| {
-                    resolve_multi_cb(&m.candidates, &exact_counts, pseudocount)
-                        .map(|cb| (m.read_index, cb, m.umi))
-                }));
-            for (read_index, cb, umi) in resolved {
+        let no_feature = std::mem::take(&mut *recorder.no_feature.lock().unwrap());
+        let no_feature_multi = std::mem::take(&mut *recorder.no_feature_multi.lock().unwrap());
+        let resolved = no_feature
+            .into_iter()
+            .filter(|r| cb_passes_one_exact(one_exact, &exact_counts, r.cb))
+            .map(|r| (r.read_index, r.cb, r.umi))
+            .chain(no_feature_multi.into_iter().filter_map(|m| {
+                resolve_multi_cb(&m.candidates, &exact_counts, pseudocount)
+                    .map(|cb| (m.read_index, cb, m.umi))
+            }));
+        for (read_index, cb, umi) in resolved {
+            if let Some(slot) = info.get_mut(read_index as usize) {
+                *slot = crate::solo::ReadInfo { cb, umi };
+            }
+        }
+        for (_, read_info) in &per_cell {
+            for &(read_index, entry) in read_info {
                 if let Some(slot) = info.get_mut(read_index as usize) {
-                    *slot = crate::solo::ReadInfo { cb, umi };
+                    *slot = entry;
                 }
             }
         }
-        for co in cell_outs {
-            body.write_all(&co.body).map_err(|e| Error::io(e, dir))?;
-            nnz += co.genes.len();
-            if let Some(s) = co.stat {
-                cell_stats.push(s);
-            }
-            if let Some(info) = info_guard.as_mut() {
-                for (read_index, entry) in co.read_info {
-                    if let Some(slot) = info.get_mut(read_index as usize) {
-                        *slot = entry;
-                    }
-                }
-            }
-        }
-        drop(info_guard);
-        body.flush().map_err(|e| Error::io(e, dir))?;
     }
-
-    Ok((
-        body_tmp,
-        MatrixStats {
-            nnz,
-            cells: cell_stats,
-            unique_reads,
-            dropped_one_exact,
-            dropped_posterior,
-        },
-    ))
+    (per_cell.into_iter().map(|(c, _)| c).collect(), stats)
 }
 
-/// Write a final `matrix.mtx[.gz]` = MatrixMarket header + (optionally
-/// cb-remapped/filtered) body. With `remap = None` the body is copied verbatim
-/// (raw); with `Some(map)` only columns in the map survive, renumbered to the
-/// `n_cols` called cells. Returns the entry count written.
-fn finalize_matrix(
-    body: &tempfile::NamedTempFile,
-    out_path: &Path,
-    gzip: bool,
-    n_features: usize,
-    n_cols: usize,
-    raw_nnz: usize,
-    remap: Option<&HashMap<u32, u32>>,
-) -> Result<usize, Error> {
-    // For the filtered matrix we must know nnz before the header, so first build
-    // the remapped body into a temp and count it; raw reuses the known nnz.
-    let (src, nnz): (PathBuf, usize) = match remap {
-        None => (body.path().to_path_buf(), raw_nnz),
-        Some(map) => {
-            let dir = out_path.parent().unwrap_or_else(|| Path::new("."));
-            let mut ftmp = tempfile::Builder::new()
-                .prefix(".matrix_filt")
-                .tempfile_in(dir)
-                .map_err(|e| Error::io(e, dir))?;
-            let mut kept = 0usize;
-            {
-                let mut w = std::io::BufWriter::new(ftmp.as_file_mut());
-                let reader = BufReader::new(
-                    std::fs::File::open(body.path()).map_err(|e| Error::io(e, body.path()))?,
-                );
-                for line in reader.lines() {
-                    let line = line.map_err(|e| Error::io(e, body.path()))?;
-                    let mut it = line.split(' ');
-                    let (Some(gene), Some(cb1), Some(cnt)) = (it.next(), it.next(), it.next())
-                    else {
-                        continue;
-                    };
-                    let cb0: u32 = cb1.parse::<u32>().unwrap_or(0).saturating_sub(1);
-                    if let Some(&col) = map.get(&cb0) {
-                        writeln!(w, "{gene} {col} {cnt}").map_err(|e| Error::io(e, out_path))?;
-                        kept += 1;
-                    }
-                }
-                w.flush().map_err(|e| Error::io(e, out_path))?;
-            }
-            (
-                ftmp.into_temp_path()
-                    .keep()
-                    .map_err(|e| Error::io(e.error, out_path))?,
-                kept,
-            )
-        }
-    };
+/// `--soloMultiMappers`: the feature's gene-ambiguous records whose barcode
+/// passes `oneExact` (STAR applies it in `inputRecords`, to these reads too),
+/// plus `(counted, dropped)` for [`DedupStats::record`]. Consumes the records.
+pub(crate) fn multi_gene_records(
+    ctx: &SoloContext,
+    recorder: &crate::solo::SoloRecorder,
+) -> (Vec<crate::solo::MultiGeneRecord>, (u64, u64)) {
+    let exact_counts = ctx.whitelist.exact_count_snapshot();
+    let one_exact = ctx.match_type.one_exact();
+    let mut mg = std::mem::take(&mut *recorder.multi_gene.lock().unwrap());
+    let before = mg.len();
+    mg.retain(|r| cb_passes_one_exact(one_exact, &exact_counts, r.cb));
+    let counted = mg.len() as u64;
+    (mg, (counted, before as u64 - counted))
+}
 
-    write_file(out_path, gzip, |w| {
-        writeln!(w, "%%MatrixMarket matrix coordinate integer general")
-            .map_err(|e| Error::io(e, out_path))?;
-        writeln!(w, "%").map_err(|e| Error::io(e, out_path))?;
-        writeln!(w, "{n_features} {n_cols} {nnz}").map_err(|e| Error::io(e, out_path))?;
-        let mut r = std::fs::File::open(&src).map_err(|e| Error::io(e, &src))?;
-        std::io::copy(&mut r, w).map_err(|e| Error::io(e, out_path))?;
-        Ok(())
-    })?;
-    if remap.is_some() {
-        let _ = std::fs::remove_file(&src); // best-effort cleanup of the filtered temp
+/// One contiguous `[start, end)` slice per distinct key in a key-sorted slice.
+fn cell_bounds<T>(sorted: &[T], key: impl Fn(&T) -> u32) -> Vec<(usize, usize)> {
+    let mut bounds = Vec::new();
+    let mut i = 0;
+    while i < sorted.len() {
+        let k = key(&sorted[i]);
+        let mut j = i + 1;
+        while j < sorted.len() && key(&sorted[j]) == k {
+            j += 1;
+        }
+        bounds.push((i, j));
+        i = j;
     }
-    Ok(nnz)
+    bounds
+}
+
+/// Per-cell counts as a cells × features CSR. Rows span the **whole whitelist**
+/// (`n_rows`), so row index == whitelist barcode index and every matrix in the
+/// run shares one `obs` axis; barcodes with no counts are empty rows.
+#[cfg(feature = "scverse-out")]
+pub(crate) fn cells_to_csr(
+    cells: &[CellCounts],
+    n_rows: usize,
+    n_cols: usize,
+) -> Result<CsrMatrix<u64>, Error> {
+    let nnz: usize = cells.iter().map(|c| c.entries.len()).sum();
+    let mut row_offsets = Vec::with_capacity(n_rows + 1);
+    let mut col_indices = Vec::with_capacity(nnz);
+    let mut values = Vec::with_capacity(nnz);
+    for cell in cells {
+        // Empty rows for the whitelist barcodes between the last cell and this one.
+        row_offsets.resize(cell.cb as usize + 1, col_indices.len());
+        col_indices.extend(cell.entries.iter().map(|&(g, _)| g as usize));
+        values.extend(cell.entries.iter().map(|&(_, c)| c));
+    }
+    row_offsets.resize(n_rows + 1, col_indices.len());
+    CsrMatrix::try_from_csr_data(n_rows, n_cols, row_offsets, col_indices, values)
+        .map_err(|e| Error::Parameter(format!("building solo count matrix: {e}")))
 }
 
 /// `--soloMultiMappers` method (non-`Unique` ones produce a `UniqueAndMult-*.mtx`).
@@ -798,7 +740,7 @@ pub enum MultiMethod {
 }
 
 impl MultiMethod {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             MultiMethod::Uniform => "Uniform",
             MultiMethod::Rescue => "Rescue",
@@ -824,7 +766,7 @@ impl MultiMethod {
 /// Distribute one cell's gene-ambiguous molecules across their gene sets and add
 /// to the unique counts `u`, returning the combined (unique + multi) per-gene
 /// counts. `molecules` is one gene set per deduplicated multi-gene UMI.
-fn distribute_multi(
+pub(crate) fn distribute_multi(
     method: MultiMethod,
     u: &HashMap<u32, f64>,
     molecules: &[Vec<u32>],
@@ -913,145 +855,76 @@ fn distribute_multi(
     out
 }
 
-/// Format a real matrix value as STAR's `ostream << double` does
-/// (`SoloFeature_outputResults.cpp:181-223`): [`fmt_double`].
-fn fmt_real(v: f64) -> String {
-    fmt_double(v)
-}
-
-/// Write the `UniqueAndMult-<method>.mtx` matrices (real-valued) for the
-/// `--soloMultiMappers` methods. Re-reads the raw matrix body (per-cell unique
-/// counts, cb-ascending) and merges each cell with its gene-ambiguous molecules
-/// (deduplicated by UMI, gene set = union). Cells present only in multi records
-/// (no unique gene) are skipped.
-#[allow(clippy::too_many_arguments)]
-fn build_multi_matrices(
-    raw_body: &tempfile::NamedTempFile,
+/// CSR variant of [`build_multi_matrices`]: given the unique counts as a
+/// whitelist × genes CSR (row index = cell barcode, as built by
+/// [`cells_to_csr`]), yields one real-valued `UniqueAndMult` matrix per
+/// `--soloMultiMappers` method, in `methods` order. Cells present only in
+/// `multi_records` (no unique gene) still get their molecules distributed, as
+/// STAR does.
+#[cfg(feature = "scverse-out")]
+pub(crate) fn multi_matrices<'a>(
+    unique: &'a CsrMatrix<u64>,
     multi_records: &[crate::solo::MultiGeneRecord],
-    methods: &[MultiMethod],
-    dir: &Path,
-    matrix_name: &str,
-    n_features: usize,
-    n_barcodes: usize,
-    gzip: bool,
-) -> Result<(), Error> {
-    if methods.is_empty() {
-        return Ok(());
+    methods: &'a [MultiMethod],
+) -> impl Iterator<Item = Result<(MultiMethod, CsrMatrix<f64>), Error>> + 'a {
+    // Per-cell multi molecules: one gene set per deduplicated UMI.
+    let mut by_cb: HashMap<u32, HashMap<u64, std::collections::BTreeSet<u32>>> = HashMap::default();
+    for r in multi_records {
+        by_cb
+            .entry(r.cb)
+            .or_default()
+            .entry(r.umi)
+            .or_default()
+            .extend(r.genes.iter().copied());
     }
-    use rayon::prelude::*;
-    let mut multi: Vec<&crate::solo::MultiGeneRecord> = multi_records.iter().collect();
-    multi.par_sort_unstable_by_key(|r| r.cb);
+    let mols: HashMap<u32, Vec<Vec<u32>>> = by_cb
+        .into_iter()
+        .map(|(cb, umis)| {
+            (
+                cb,
+                umis.into_values()
+                    .map(|g| g.into_iter().collect())
+                    .collect(),
+            )
+        })
+        .collect();
 
-    // Per-method temp body + entry count.
-    let mut bodies: Vec<tempfile::NamedTempFile> = Vec::new();
-    for _ in methods {
-        bodies.push(
-            tempfile::Builder::new()
-                .prefix(".um_body")
-                .tempfile_in(dir)
-                .map_err(|e| Error::io(e, dir))?,
-        );
-    }
-    let mut nnz = vec![0usize; methods.len()];
-
-    // Gather one cell's multi molecules (gene sets, one per deduped UMI).
-    let cell_molecules = |cb: u32, mptr: &mut usize| -> Vec<Vec<u32>> {
-        let mut by_umi: HashMap<u64, std::collections::BTreeSet<u32>> = HashMap::default();
-        while *mptr < multi.len() && multi[*mptr].cb == cb {
-            let r = multi[*mptr];
-            by_umi
-                .entry(r.umi)
-                .or_default()
-                .extend(r.genes.iter().copied());
-            *mptr += 1;
-        }
-        by_umi
-            .into_values()
-            .map(|s| s.into_iter().collect())
-            .collect()
-    };
-
-    {
-        let mut writers: Vec<std::io::BufWriter<&mut std::fs::File>> = bodies
-            .iter_mut()
-            .map(|t| std::io::BufWriter::new(t.as_file_mut()))
-            .collect();
-        let reader = BufReader::new(
-            std::fs::File::open(raw_body.path()).map_err(|e| Error::io(e, raw_body.path()))?,
-        );
-        let mut mptr = 0usize;
-        let mut cur_cb: Option<u32> = None;
-        let mut u_map: HashMap<u32, f64> = HashMap::default();
-
-        let mut flush = |cb: u32,
-                         u: &HashMap<u32, f64>,
-                         mptr: &mut usize,
-                         nnz: &mut [usize]|
-         -> Result<(), Error> {
-            let mols = cell_molecules(cb, mptr);
-            for (k, &m) in methods.iter().enumerate() {
-                let counts = distribute_multi(m, u, &mols);
-                let mut entries: Vec<(u32, f64)> =
-                    counts.into_iter().filter(|&(_, v)| v > 1e-9).collect();
-                entries.sort_unstable_by_key(|&(g, _)| g);
-                for (g, v) in entries {
-                    writeln!(writers[k], "{} {} {}", g + 1, cb + 1, fmt_real(v))
-                        .map_err(|e| Error::io(e, dir))?;
-                    nnz[k] += 1;
-                }
-            }
-            Ok(())
-        };
-
-        for line in reader.lines() {
-            let line = line.map_err(|e| Error::io(e, raw_body.path()))?;
-            let mut it = line.split(' ');
-            let (Some(gt), Some(ct), Some(vt)) = (it.next(), it.next(), it.next()) else {
+    methods.iter().map(move |&m| {
+        let mut row_offsets = Vec::with_capacity(unique.nrows() + 1);
+        let mut col_indices = Vec::with_capacity(unique.nnz());
+        let mut values = Vec::with_capacity(unique.nnz());
+        row_offsets.push(0);
+        for (cb, row) in unique.row_iter().enumerate() {
+            let cell_mols = mols.get(&(cb as u32)).map_or(&[][..], Vec::as_slice);
+            if row.nnz() == 0 && cell_mols.is_empty() {
+                row_offsets.push(col_indices.len());
                 continue;
-            };
-            let g: u32 = gt.parse::<u32>().unwrap_or(1) - 1;
-            let cb: u32 = ct.parse::<u32>().unwrap_or(1) - 1;
-            let v: f64 = vt.parse().unwrap_or(0.0);
-            if cur_cb != Some(cb) {
-                if let Some(prev) = cur_cb {
-                    flush(prev, &u_map, &mut mptr, &mut nnz)?;
-                }
-                // Cells before this one with multi-gene molecules only: STAR
-                // counts them too, with no unique genes to weigh them by.
-                while mptr < multi.len() && multi[mptr].cb < cb {
-                    flush(multi[mptr].cb, &HashMap::default(), &mut mptr, &mut nnz)?;
-                }
-                cur_cb = Some(cb);
-                u_map.clear();
             }
-            *u_map.entry(g).or_insert(0.0) += v;
+            let u: HashMap<u32, f64> = row
+                .col_indices()
+                .iter()
+                .zip(row.values())
+                .map(|(&g, &v)| (g as u32, v as f64))
+                .collect();
+            let mut entries: Vec<(u32, f64)> = distribute_multi(m, &u, cell_mols)
+                .into_iter()
+                .filter(|&(_, v)| v > 1e-9)
+                .collect();
+            entries.sort_unstable_by_key(|&(g, _)| g);
+            col_indices.extend(entries.iter().map(|&(g, _)| g as usize));
+            values.extend(entries.iter().map(|&(_, v)| v));
+            row_offsets.push(col_indices.len());
         }
-        if let Some(prev) = cur_cb {
-            flush(prev, &u_map, &mut mptr, &mut nnz)?;
-        }
-        while mptr < multi.len() {
-            flush(multi[mptr].cb, &HashMap::default(), &mut mptr, &mut nnz)?;
-        }
-        for w in &mut writers {
-            w.flush().map_err(|e| Error::io(e, dir))?;
-        }
-    }
-
-    // Finalize each UniqueAndMult-<method>.mtx (real-valued MatrixMarket).
-    for ((m, body), &n) in methods.iter().zip(&bodies).zip(&nnz) {
-        let path = dir.join(format!("UniqueAndMult-{}.mtx", m.name()));
-        write_file(&path, gzip, |w| {
-            writeln!(w, "%%MatrixMarket matrix coordinate real general")
-                .map_err(|e| Error::io(e, &path))?;
-            writeln!(w, "%").map_err(|e| Error::io(e, &path))?;
-            writeln!(w, "{n_features} {n_barcodes} {n}").map_err(|e| Error::io(e, &path))?;
-            let mut r = std::fs::File::open(body.path()).map_err(|e| Error::io(e, body.path()))?;
-            std::io::copy(&mut r, w).map_err(|e| Error::io(e, &path))?;
-            Ok(())
-        })?;
-    }
-    let _ = matrix_name; // UniqueAndMult uses a fixed name scheme
-    Ok(())
+        CsrMatrix::try_from_csr_data(
+            row_offsets.len() - 1,
+            unique.ncols(),
+            row_offsets,
+            col_indices,
+            values,
+        )
+        .map(|csr| (m, csr))
+        .map_err(|e| Error::Parameter(format!("building UniqueAndMult-{} matrix: {e}", m.name())))
+    })
 }
 
 /// CellRanger's multi-gene UMI resolution, as STAR implements it for
@@ -1211,7 +1084,7 @@ fn knee_cr22(umis_desc: &[u64], n_expected: usize, max_pct: f64, max_min_ratio: 
 /// Whitelist indices of called cells (sorted ascending) per `--soloCellFilter`.
 /// `None` → no filtered/ output. `EmptyDrops_CR` writes only the knee-guaranteed
 /// cells here (the Monte-Carlo rescue is the standalone `emptydrops` binary).
-fn called_cells(cells: &[CellStat], filter: &[String]) -> Option<Vec<u32>> {
+pub(crate) fn called_cells(cells: &[CellStat], filter: &[String]) -> Option<Vec<u32>> {
     let method = filter.first().map_or("CellRanger2.2", String::as_str);
     let arg = |i: usize, d: f64| filter.get(i).and_then(|s| s.parse().ok()).unwrap_or(d);
     let mut cbs: Vec<u32> = match method {
@@ -1257,13 +1130,14 @@ fn called_cells(cells: &[CellStat], filter: &[String]) -> Option<Vec<u32>> {
 
 /// `--soloCellFilter EmptyDrops_CR`: the CR2.2-knee guaranteed cells PLUS cells
 /// rescued by the EmptyDrops multinomial Monte-Carlo test (STAR
-/// `SoloFeature_emptyDrops_CR.cpp`). Per-cell gene profiles for the ambient +
-/// candidate cells are read back from the raw matrix body. `filter` is the
+/// `SoloFeature_emptyDrops_CR.cpp`). `triplets` streams the raw counts as 0-based
+/// `(gene, cb, count)` — only the ambient + candidate cells are kept, so it need
+/// not be materialized. `filter` is the
 /// `EmptyDrops_CR nExpected maxPct maxMinRatio indMin indMax umiMin
 /// umiMinFracMedian candMaxN FDR [simN]` argument list.
-fn emptydrops_called(
+pub(crate) fn emptydrops_called(
     cells: &[CellStat],
-    body: &tempfile::NamedTempFile,
+    triplets: impl Iterator<Item = Result<(u32, u32, u32), Error>>,
     n_features: usize,
     filter: &[String],
 ) -> Result<Vec<u32>, Error> {
@@ -1311,21 +1185,12 @@ fn emptydrops_called(
         .map(|c| c.cb)
         .collect();
 
-    // Re-read the raw body for ambient (summed) + per-candidate profiles.
+    // Stream the raw counts for ambient (summed) + per-candidate profiles.
     let mut ambient = vec![0f64; n_features];
     let mut amb_total = 0f64;
     let mut cand_profiles: HashMap<u32, Vec<(u32, u32)>> = HashMap::default();
-    let reader =
-        BufReader::new(std::fs::File::open(body.path()).map_err(|e| Error::io(e, body.path()))?);
-    for line in reader.lines() {
-        let line = line.map_err(|e| Error::io(e, body.path()))?;
-        let mut it = line.split(' ');
-        let (Some(gt), Some(ct), Some(vt)) = (it.next(), it.next(), it.next()) else {
-            continue;
-        };
-        let g = gt.parse::<u32>().unwrap_or(1) - 1;
-        let cb = ct.parse::<u32>().unwrap_or(1) - 1;
-        let v = vt.parse::<u32>().unwrap_or(0);
+    for t in triplets {
+        let (g, cb, v) = t?;
         if ambient_set.contains(&cb) {
             ambient[g as usize] += v as f64;
             amb_total += v as f64;
@@ -1498,650 +1363,111 @@ fn emptydrops_called(
     Ok(called)
 }
 
-/// Write the raw gene-count matrix + `Summary.csv` for a finished solo run.
-/// Only `Barcodes.stats` (with a warning) when there is no explicit whitelist.
-pub fn write_gene_matrix(
-    ctx: &SoloContext,
-    params: &crate::params::Parameters,
-    align_stats: &crate::stats::AlignmentStats,
-    sj_stats: Option<&crate::junction::SpliceJunctionStats>,
-    genome: &crate::genome::Genome,
-) -> Result<(), Error> {
-    // STAR writes it before any feature (`Solo.cpp:53-64`).
-    write_barcode_stats(ctx, params)?;
-    let CbWhitelist::List { sorted, .. } = &ctx.whitelist else {
-        log::warn!(
-            "STARsolo: --soloCBwhitelist None matrix output is not yet supported (Phase 14.4); skipping matrix"
-        );
-        return Ok(());
-    };
-
-    let method: UmiDedup = params
-        .solo_umi_dedup
-        .first()
-        .map_or("1MM_All", String::as_str)
-        .parse()
-        .unwrap_or(UmiDedup::OneMmAll);
-    let filtering: UmiFiltering = params
-        .solo_umi_filtering
-        .first()
-        .map_or("-", String::as_str)
-        .parse()
-        .unwrap_or(UmiFiltering::None);
-    // `*_pseudocounts` CB-match types add 1 to the posterior prior.
-    let pseudocount = if params.solo_cb_match_wl_type.contains("pseudocounts") {
-        1.0
-    } else {
-        0.0
-    };
-    let umi_len = params.solo_umi_len as usize;
-
-    let solo_dir = params
-        .solo_out_file_names
-        .first()
-        .cloned()
-        .unwrap_or_else(|| "Solo.out/".to_string());
-    let features_name = params
-        .solo_out_file_names
-        .get(1)
-        .cloned()
-        .unwrap_or_else(|| "features.tsv".to_string());
-    let barcodes_name = params
-        .solo_out_file_names
-        .get(2)
-        .cloned()
-        .unwrap_or_else(|| "barcodes.tsv".to_string());
-    let matrix_name = params
-        .solo_out_file_names
-        .get(3)
-        .cloned()
-        .unwrap_or_else(|| "matrix.mtx".to_string());
-
-    // Global mapping funnel (shared across features). The region tallies are
-    // CellRanger-style positional bins over uniquely-mapped reads, populated only
-    // when both Gene and GeneFull run (otherwise the split is unavailable).
-    use std::sync::atomic::Ordering;
-    let total_reads = align_stats.total_reads.load(Ordering::Relaxed);
-    let mapped_unique = align_stats.uniquely_mapped.load(Ordering::Relaxed);
-    let mapped_multi = align_stats.multi_mapped.load(Ordering::Relaxed);
-    let summary_run = SummaryContext {
-        n_reads: total_reads,
-        mapped_unique,
-        mapped_multi,
-        barcodes: &ctx.stats,
-        rna_q30: (
-            ctx.rna_q30[0].load(Ordering::Relaxed),
-            ctx.rna_q30[1].load(Ordering::Relaxed),
-        ),
-        multimappers: !MultiMethod::parse_list(&params.solo_multi_mappers).is_empty(),
-    };
-    // `--soloCellRangerSummary Yes` only (a rustar-aligner extension): the
-    // funnel needs both the Gene and GeneFull overlaps.
-    let have_funnel = ctx.features.contains(&crate::solo::SoloFeature::Gene)
-        && ctx.features.contains(&crate::solo::SoloFeature::GeneFull);
-    let region = ctx
-        .region_stats
-        .as_ref()
-        .filter(|_| have_funnel)
-        .map(|r| RegionFunnel {
-            exonic: r.exonic.load(Ordering::Relaxed),
-            intronic: r.intronic.load(Ordering::Relaxed),
-            intergenic: r.intergenic.load(Ordering::Relaxed),
-            antisense: r.antisense.load(Ordering::Relaxed),
-        });
-
-    let gzip = matches!(params.solo_out_gzip.as_str(), "yes" | "Yes" | "true");
-    let n_genes = ctx.gene_ann.gene_ids.len();
-    // STAR applies `oneExact` in `inputRecords`, i.e. to every feature's reads
-    // (multi-gene, SJ and Velocyto included), not only the Gene matrix.
-    let one_exact = ctx.match_type.one_exact();
-    let exact_counts = ctx.whitelist.exact_count_snapshot();
-    let multi_methods = MultiMethod::parse_list(&params.solo_multi_mappers);
-
-    // The Gene feature's called cells, which Velocyto's filtered matrices use.
-    let mut gene_called: Option<Vec<u32>> = None;
-
-    // One {prefix}{soloOutFileNames[0]}<feature>/{raw,filtered}/ per feature.
-    for (fi, (feature, recorder)) in ctx.features.iter().zip(&ctx.recorders).enumerate() {
-        let feature_dir = params.output_path(&format!("{solo_dir}{}/", feature.dir_name()));
-        let raw_dir = feature_dir.join("raw");
-        std::fs::create_dir_all(&raw_dir).map_err(|e| Error::io(e, &raw_dir))?;
-
-        // Stream the deduplicated counts into a shared temp body, then finalize
-        // the raw matrix (and the filtered one below) from it.
-        let (body, mstats) = build_matrix_body(
-            ctx,
-            recorder,
-            method,
-            filtering,
-            umi_len,
-            pseudocount,
-            &raw_dir,
-            // The feature's readInfo, if it keeps one: the first feature for
-            // the CB/UB tags, Gene for Velocyto (`ParametersSolo.cpp:418-436`).
-            ctx.read_info[fi].as_ref(),
-        )?;
-        write_features(
-            &raw_dir.join(&features_name),
-            &ctx.gene_ann.gene_ids,
-            &ctx.gene_ann.gene_names,
-            &params.solo_out_format_features_gene_field3,
-            gzip,
-        )?;
-        write_barcodes(
-            &raw_dir.join(&barcodes_name),
-            &ctx.whitelist,
-            sorted.len(),
-            gzip,
-        )?;
-        finalize_matrix(
-            &body,
-            &raw_dir.join(&matrix_name),
-            gzip,
-            n_genes,
-            sorted.len(),
-            mstats.nnz,
-            None,
-        )?;
-        log::info!(
-            "STARsolo: wrote {}/raw matrix ({} genes × {} barcodes, {} entries){}",
-            feature.dir_name(),
-            n_genes,
-            sorted.len(),
-            mstats.nnz,
-            if gzip { " [gzip]" } else { "" },
-        );
-
-        // `--soloCellReadStats CB`: the per-cell read summary, alongside the
-        // raw matrix because its UMI and gene columns are the raw totals.
-        if let Some(cell_stats) = &ctx.cell_read_stats {
-            let umi_gene: std::collections::BTreeMap<u32, (u32, u32)> = mstats
-                .cells
-                .iter()
-                .map(|c| (c.cb, (c.n_umis as u32, c.n_genes)))
-                .collect();
-            let path = feature_dir.join("CellReads.stats");
-            let text = cell_stats.lock().unwrap().render(
-                |cb| {
-                    ctx.whitelist
-                        .barcode_string(cb)
-                        .unwrap_or_else(|| cb.to_string())
-                },
-                &umi_gene,
-            );
-            std::fs::write(&path, text).map_err(|e| Error::io(e, &path))?;
-            log::info!("STARsolo: wrote {}/CellReads.stats", feature.dir_name());
-        }
-
-        // Filtered (cell-called) matrix per --soloCellFilter. EmptyDrops_CR runs
-        // the Monte-Carlo rescue (needs the per-cell profiles in the body).
-        let called = if params
-            .solo_cell_filter
-            .first()
-            .is_some_and(|m| m == "EmptyDrops_CR")
-        {
-            Some(emptydrops_called(
-                &mstats.cells,
-                &body,
-                n_genes,
-                &params.solo_cell_filter,
-            )?)
-        } else {
-            called_cells(&mstats.cells, &params.solo_cell_filter)
-        };
-        if *feature == crate::solo::SoloFeature::Gene {
-            gene_called.clone_from(&called);
-        }
-        let called_for_summary = called.clone();
-        if let Some(cbs) = called
-            && !cbs.is_empty()
-        {
-            let filt_dir = feature_dir.join("filtered");
-            std::fs::create_dir_all(&filt_dir).map_err(|e| Error::io(e, &filt_dir))?;
-            let remap: HashMap<u32, u32> = cbs
-                .iter()
-                .enumerate()
-                .map(|(i, &cb)| (cb, i as u32 + 1))
-                .collect();
-            write_features(
-                &filt_dir.join(&features_name),
-                &ctx.gene_ann.gene_ids,
-                &ctx.gene_ann.gene_names,
-                &params.solo_out_format_features_gene_field3,
-                gzip,
-            )?;
-            write_barcodes_subset(&filt_dir.join(&barcodes_name), &ctx.whitelist, &cbs, gzip)?;
-            let fnnz = finalize_matrix(
-                &body,
-                &filt_dir.join(&matrix_name),
-                gzip,
-                n_genes,
-                cbs.len(),
-                0,
-                Some(&remap),
-            )?;
-            log::info!(
-                "STARsolo: wrote {}/filtered matrix ({} cells, {} entries)",
-                feature.dir_name(),
-                cbs.len(),
-                fnnz,
-            );
-        }
-
-        // --soloMultiMappers: UniqueAndMult-<method>.mtx alongside raw.
-        let (mut multi_counted, mut multi_dropped) = (0u64, 0u64);
-        if !multi_methods.is_empty() {
-            let mut mg = recorder.multi_gene.lock().unwrap();
-            let before = mg.len();
-            mg.retain(|r| cb_passes_one_exact(one_exact, &exact_counts, r.cb));
-            multi_counted = mg.len() as u64;
-            multi_dropped = (before - mg.len()) as u64;
-            build_multi_matrices(
-                &body,
-                &mg,
-                &multi_methods,
-                &raw_dir,
-                &matrix_name,
-                n_genes,
-                sorted.len(),
-                gzip,
-            )?;
-            log::info!(
-                "STARsolo: wrote {} UniqueAndMult matrices for {} ({} ambiguous reads)",
-                multi_methods.len(),
-                feature.dir_name(),
-                mg.len(),
-            );
-        }
-
-        // Features.stats: the counting-stage figures (`inputRecords`,
-        // `collapseUMIall`) join the per-read ones from `process_read`.
-        {
-            use crate::solo::FeatureStats as F;
-            let st = &ctx.feature_stats[fi];
-            st.add(
-                F::NO_MM_TO_WL_WITHOUT_EXACT,
-                mstats.dropped_one_exact + multi_dropped,
-            );
-            st.add(F::NO_TOO_MANY_WL_MATCHES, mstats.dropped_posterior);
-            st.add(F::YES_WL_MATCH, mstats.unique_reads + multi_counted);
-            st.add(F::YES_SUB_WL_MATCH_UNIQUE_FEATURE, mstats.unique_reads);
-            st.add(F::YES_UMIS, mstats.cells.iter().map(|c| c.n_umis).sum());
-            st.add(
-                F::YES_CELL_BARCODES,
-                mstats.cells.iter().filter(|c| c.n_genes > 0).count() as u64,
-            );
-            let values: Vec<u64> = (0..F::NAMES.len()).map(|i| st.get(i)).collect();
-            write_stats_file(&feature_dir.join("Features.stats"), &F::NAMES, &values)?;
-        }
-        // Summary.csv, with the called-cell block and UMIperCellSorted.txt
-        // unless `--soloCellFilter None`.
-        let cell_summary = match &called_for_summary {
-            Some(cbs) => Some(CellSummary::new(
-                &mstats.cells,
-                cbs,
-                genes_in_cells(&body, cbs)?,
-            )),
-            None => None,
-        };
-        write_summary(
-            &feature_dir.join("Summary.csv"),
-            feature.dir_name(),
-            &summary_run,
-            &ctx.feature_stats[fi],
-            cell_summary.as_ref(),
-        )?;
-        if called_for_summary.is_some() {
-            write_umi_per_cell_sorted(&feature_dir.join("UMIperCellSorted.txt"), &mstats.cells)?;
-        }
-        log::info!("STARsolo: wrote {}/Summary.csv", feature.dir_name());
-        // CellRanger-style mapping funnel goes in a SEPARATE additional file so the
-        // faithful Summary.csv is never altered (PR #90 review: keep this release a
-        // drop-in faithful port; output-changing features come later).
-        if let Some(r) = region {
-            write_cellranger_summary(
-                &feature_dir.join("CellRanger.summary.csv"),
-                total_reads,
-                mapped_unique,
-                r,
-            )?;
-            log::info!(
-                "STARsolo: wrote {}/CellRanger.summary.csv",
-                feature.dir_name()
-            );
-        }
-    }
-
-    // Transcript3p: rows are transcripts, columns are clusters rather than
-    // cells, since the isoform EM needs more UMIs than one cell provides.
-    if let (Some(acc), Some(tx)) = (&ctx.transcript3p, &ctx.transcriptome) {
-        let dir = params.output_path(&format!("{solo_dir}Transcript3p/raw/"));
-        std::fs::create_dir_all(&dir).map_err(|e| Error::io(e, &dir))?;
-
-        let cluster_cb = match &params.solo_cluster_cb_file {
-            Some(path) => {
-                let text = std::fs::read_to_string(path).map_err(|e| Error::io(e, path))?;
-                crate::solo::transcript3p::load_cluster_cb(&text, |cb| {
-                    ctx.whitelist.index_of_barcode(cb.as_bytes())
-                })
-            }
-            // Validation requires the file, so this is unreachable in practice;
-            // an empty map quantifies nothing rather than inventing a cluster.
-            None => std::collections::BTreeMap::new(),
-        };
-
-        let acc = acc.lock().unwrap();
-        let out = crate::solo::transcript3p::quantify(&acc, tx, &cluster_cb);
-        for (name, body) in [
-            (matrix_name.as_str(), &out.matrix),
-            (features_name.as_str(), &out.features),
-            (
-                "transcriptEndDistanceDistribution.txt",
-                &out.distance_distribution,
-            ),
-        ] {
-            let path = dir.join(name);
-            std::fs::write(&path, body).map_err(|e| Error::io(e, &path))?;
-        }
-        log::info!(
-            "STARsolo: wrote Transcript3p/raw ({} transcripts × {} clusters)",
-            tx.n_transcripts(),
-            cluster_cb
-                .values()
-                .collect::<std::collections::BTreeSet<_>>()
-                .len(),
-        );
-    }
-
-    // SJ (splice-junction) feature: rows are the SJ.out.tab junctions.
-    if ctx.sj_enabled
-        && let Some(sjs) = sj_stats
-    {
-        let sj_dir = params.output_path(&format!("{solo_dir}SJ/raw/"));
-        std::fs::create_dir_all(&sj_dir).map_err(|e| Error::io(e, &sj_dir))?;
-        let order = sjs.sj_feature_order(params); // (intron_start, intron_end), row order
-        let row: HashMap<(u64, u64), u32> = order
-            .iter()
-            .enumerate()
-            .map(|(i, &k)| (k, i as u32))
-            .collect();
-        // features.tsv = the SJ.out.tab lines (same sorted order as the rows).
-        write_file(&sj_dir.join(&features_name), gzip, |w| {
-            sjs.write_sj_lines(w, genome, params).map(|_| ())
-        })?;
-        write_barcodes(
-            &sj_dir.join(&barcodes_name),
-            &ctx.whitelist,
-            sorted.len(),
-            gzip,
-        )?;
-        let umi_len = params.solo_umi_len as usize;
-        // STAR's per-line filters (`SoloReadFeature_inputRecords.cpp:23-104`),
-        // counted only for a junction with a row: STAR skips the others first.
-        let has_row = |start: u64, end: u64| row.contains_key(&(start, end));
-        let crate::solo::SjRecords {
-            unique: mut sj_records,
-            multi,
-        } = std::mem::take(&mut *ctx.sj_records.lock().unwrap());
-        let mut dropped_one_exact = 0u64;
-        sj_records.retain(|r| {
-            let keep = cb_passes_one_exact(one_exact, &exact_counts, r.cb);
-            dropped_one_exact += u64::from(!keep && has_row(r.intron_start, r.intron_end));
-            keep
-        });
-        let mut dropped_posterior = 0u64;
-        for m in multi {
-            if let Some(cb) = resolve_multi_cb(&m.candidates, &exact_counts, pseudocount) {
-                sj_records.push(crate::solo::SjCountRecord {
-                    cb,
-                    umi: m.umi,
-                    intron_start: m.intron_start,
-                    intron_end: m.intron_end,
-                    exact: false,
-                });
-            } else if has_row(m.intron_start, m.intron_end) {
-                dropped_posterior += 1;
-            }
-        }
-        let sj_counts = build_sj_matrix(
-            &sj_records,
-            &row,
-            method,
-            umi_len,
-            &sj_dir.join(&matrix_name),
-            order.len(),
-            sorted.len(),
-            gzip,
-        )?;
-        log::info!(
-            "STARsolo: wrote SJ/raw matrix ({} junctions × {} barcodes, {} entries)",
-            order.len(),
-            sorted.len(),
-            sj_counts.nnz,
-        );
-        {
-            use crate::solo::FeatureStats as F;
-            let st = &ctx.sj_stats;
-            st.add(F::NO_MM_TO_WL_WITHOUT_EXACT, dropped_one_exact);
-            st.add(F::NO_TOO_MANY_WL_MATCHES, dropped_posterior);
-            st.add(F::YES_WL_MATCH, sj_counts.reads);
-            st.add(F::YES_SUB_WL_MATCH_EXACT, sj_counts.exact);
-            st.add(F::YES_SUB_WL_MATCH_UNIQUE_FEATURE, sj_counts.reads);
-            st.add(F::YES_UMIS, sj_counts.umis);
-            st.add(F::YES_CELL_BARCODES, sj_counts.cells);
-            let sj_root = params.output_path(&format!("{solo_dir}SJ/"));
-            write_feature_stats_and_summary(&sj_root, "SJ", &summary_run, st)?;
-        }
-    }
-
-    // Velocyto feature: spliced / unspliced / ambiguous gene×cell matrices.
-    if ctx.velocyto_enabled {
-        let velo_dir = params.output_path(&format!("{solo_dir}Velocyto/raw/"));
-        std::fs::create_dir_all(&velo_dir).map_err(|e| Error::io(e, &velo_dir))?;
-        write_features(
-            &velo_dir.join(&features_name),
-            &ctx.gene_ann.gene_ids,
-            &ctx.gene_ann.gene_names,
-            &params.solo_out_format_features_gene_field3,
-            gzip,
-        )?;
-        write_barcodes(
-            &velo_dir.join(&barcodes_name),
-            &ctx.whitelist,
-            sorted.len(),
-            gzip,
-        )?;
-        // Cells and UMIs come from the Gene feature's readInfo, which UMI
-        // collapsing of that feature filled above.
-        let records = std::mem::take(&mut *ctx.velocyto_records.lock().unwrap());
-        let counts = {
-            let gene_info = ctx
-                .gene_read_info()
-                .expect("Velocyto keeps the Gene feature's readInfo")
-                .lock()
-                .unwrap();
-            count_velocyto(&records, &gene_info, &ctx.gene_model)
-        };
-        let nnz = write_velocyto_matrices(
-            &counts,
-            |cb| Some(cb + 1),
-            &velo_dir,
-            n_genes,
-            sorted.len(),
-            gzip,
-        )?;
-        log::info!(
-            "STARsolo: wrote Velocyto/raw matrices ({} entries each)",
-            nnz[0]
-        );
-        {
-            // `countVelocyto` adds only the UMIs and cells (`:144-145`).
-            use crate::solo::FeatureStats as F;
-            let st = &ctx.velocyto_stats;
-            st.add(
-                F::YES_UMIS,
-                counts
-                    .iter()
-                    .map(|&(_, _, c)| u64::from(c.iter().sum::<u32>()))
-                    .sum(),
-            );
-            let mut cells: Vec<u32> = counts.iter().map(|&(cb, _, _)| cb).collect();
-            cells.dedup();
-            st.add(F::YES_CELL_BARCODES, cells.len() as u64);
-            let velo_root = params.output_path(&format!("{solo_dir}Velocyto/"));
-            write_feature_stats_and_summary(&velo_root, "Velocyto", &summary_run, st)?;
-        }
-
-        // Filtered: the Gene feature's called cells that Velocyto detected,
-        // i.e. that a read with a Velocyto record matched
-        // (`SoloFeature_cellFiltering.cpp:16-30`).
-        if let Some(gene_cells) = &gene_called
-            && !gene_cells.is_empty()
-        {
-            let mut cells: Vec<u32> = gene_cells
-                .iter()
-                .copied()
-                .filter(|&cb| records.detected(cb))
-                .collect();
-            cells.sort_unstable();
-            // No detected cell: STAR writes no filtered matrices
-            // (`SoloFeature_cellFiltering.cpp:106-108`).
-            if cells.is_empty() {
-                return Ok(());
-            }
-            let column: HashMap<u32, u32> = cells
-                .iter()
-                .enumerate()
-                .map(|(i, &cb)| (cb, i as u32 + 1))
-                .collect();
-            let filt_dir = params.output_path(&format!("{solo_dir}Velocyto/filtered/"));
-            std::fs::create_dir_all(&filt_dir).map_err(|e| Error::io(e, &filt_dir))?;
-            write_features(
-                &filt_dir.join(&features_name),
-                &ctx.gene_ann.gene_ids,
-                &ctx.gene_ann.gene_names,
-                &params.solo_out_format_features_gene_field3,
-                gzip,
-            )?;
-            write_barcodes_subset(&filt_dir.join(&barcodes_name), &ctx.whitelist, &cells, gzip)?;
-            let fnnz = write_velocyto_matrices(
-                &counts,
-                |cb| column.get(&cb).copied(),
-                &filt_dir,
-                n_genes,
-                cells.len(),
-                gzip,
-            )?;
-            log::info!(
-                "STARsolo: wrote Velocyto/filtered matrices ({} cells, {} entries each)",
-                cells.len(),
-                fnnz[0],
-            );
-        }
-    }
-    Ok(())
+/// What the SJ matrix counted, for its `Features.stats`: STAR's per-line
+/// `inputRecords` drops, the records whose junction is a row (STAR's counted SJ
+/// "reads", one per junction), their UMIs, and the cells with any.
+#[derive(Debug, Default)]
+pub(crate) struct SjCounts {
+    pub dropped_one_exact: u64,
+    pub dropped_posterior: u64,
+    pub reads: u64,
+    /// Of `reads`, those with an exactly matched barcode.
+    pub exact: u64,
+    pub umis: u64,
+    pub cells: u64,
 }
 
-/// Build the SJ feature matrix from (cell, UMI, junction) records, mapping each
-/// junction's absolute intron coords to its `SJ.out.tab` row and UMI-collapsing
-/// per (cell, junction). Junctions not in `row` (filtered out of SJ.out.tab) are
-/// dropped. Same MatrixMarket layout as the gene matrix (junctions are rows).
-#[allow(clippy::too_many_arguments)]
-fn build_sj_matrix(
-    records: &[crate::solo::SjCountRecord],
-    row: &HashMap<(u64, u64), u32>,
-    method: UmiDedup,
-    umi_len: usize,
-    matrix_path: &Path,
-    n_junctions: usize,
-    n_barcodes: usize,
-    gzip: bool,
-) -> Result<SjCounts, Error> {
-    // Group by cell barcode (ascending column order).
-    use rayon::prelude::*;
-    let mut recs: Vec<&crate::solo::SjCountRecord> = records.iter().collect();
-    recs.par_sort_unstable_by_key(|r| r.cb);
+impl SjCounts {
+    pub(crate) fn record(&self, st: &crate::solo::FeatureStats) {
+        use crate::solo::FeatureStats as F;
+        st.add(F::NO_MM_TO_WL_WITHOUT_EXACT, self.dropped_one_exact);
+        st.add(F::NO_TOO_MANY_WL_MATCHES, self.dropped_posterior);
+        st.add(F::YES_WL_MATCH, self.reads);
+        st.add(F::YES_SUB_WL_MATCH_EXACT, self.exact);
+        st.add(F::YES_SUB_WL_MATCH_UNIQUE_FEATURE, self.reads);
+        st.add(F::YES_UMIS, self.umis);
+        st.add(F::YES_CELL_BARCODES, self.cells);
+    }
+}
 
-    let dir = matrix_path.parent().unwrap_or_else(|| Path::new("."));
-    let mut body_tmp = tempfile::Builder::new()
-        .prefix(".sj_body")
-        .tempfile_in(dir)
-        .map_err(|e| Error::io(e, dir))?;
-    let mut nnz = 0usize;
+/// Collapse the SJ feature's (cell, UMI, junction) records into per-cell counts,
+/// mapping each junction's absolute intron coords to its `SJ.out.tab` row.
+/// Junctions not in `row` (filtered out of SJ.out.tab) are dropped. Same shape
+/// as [`dedup_cells`]: cb-ascending cells, junction-ascending entries. Consumes
+/// the context's SJ records.
+pub(crate) fn sj_cells(
+    ctx: &SoloContext,
+    row: &HashMap<(u64, u64), u32>,
+    opts: &CountOptions,
+) -> (Vec<CellCounts>, SjCounts) {
+    let exact_counts = ctx.whitelist.exact_count_snapshot();
+    let one_exact = ctx.match_type.one_exact();
     let mut counts = SjCounts::default();
-    {
-        let mut body = std::io::BufWriter::new(body_tmp.as_file_mut());
-        let mut i = 0;
-        while i < recs.len() {
-            let cb = recs[i].cb;
+    // STAR's per-line filters (`SoloReadFeature_inputRecords.cpp:23-104`),
+    // counted only for a junction with a row: STAR skips the others first.
+    let has_row = |start: u64, end: u64| row.contains_key(&(start, end));
+    let crate::solo::SjRecords {
+        unique: mut records,
+        multi,
+    } = std::mem::take(&mut *ctx.sj_records.lock().unwrap());
+    records.retain(|r| {
+        let keep = cb_passes_one_exact(one_exact, &exact_counts, r.cb);
+        counts.dropped_one_exact += u64::from(!keep && has_row(r.intron_start, r.intron_end));
+        keep
+    });
+    for m in multi {
+        if let Some(cb) = resolve_multi_cb(&m.candidates, &exact_counts, opts.pseudocount) {
+            records.push(crate::solo::SjCountRecord {
+                cb,
+                umi: m.umi,
+                intron_start: m.intron_start,
+                intron_end: m.intron_end,
+                exact: false,
+            });
+        } else if has_row(m.intron_start, m.intron_end) {
+            counts.dropped_posterior += 1;
+        }
+    }
+
+    use rayon::prelude::*;
+    records.par_sort_unstable_by_key(|r| r.cb);
+    let per_cell: Vec<(CellCounts, u64, u64)> = cell_bounds(&records, |r| r.cb)
+        .par_iter()
+        .map(|&(i, j)| {
             // junction row → (umi → read count) for this cell.
             let mut sj_umis: HashMap<u32, HashMap<u64, u32>> = HashMap::default();
-            while i < recs.len() && recs[i].cb == cb {
-                let r = recs[i];
+            let (mut reads, mut exact) = (0u64, 0u64);
+            for r in &records[i..j] {
                 if let Some(&rw) = row.get(&(r.intron_start, r.intron_end)) {
                     *sj_umis.entry(rw).or_default().entry(r.umi).or_insert(0) += 1;
-                    counts.reads += 1;
-                    counts.exact += u64::from(r.exact);
+                    reads += 1;
+                    exact += u64::from(r.exact);
                 }
-                i += 1;
             }
             let mut entries: Vec<(u32, u64)> = sj_umis
                 .into_iter()
-                .map(|(rw, umis)| (rw, dedup_count(&umis, method, umi_len)))
+                .map(|(rw, umis)| (rw, dedup_count(&umis, opts.method, opts.umi_len)))
                 .filter(|&(_, c)| c > 0)
                 .collect();
             entries.sort_unstable_by_key(|&(rw, _)| rw);
-            if !entries.is_empty() {
-                counts.cells += 1;
-            }
-            for (rw, c) in entries {
-                counts.umis += c;
-                writeln!(body, "{} {} {}", rw + 1, cb + 1, c).map_err(|e| Error::io(e, dir))?;
-                nnz += 1;
-            }
-        }
-        body.flush().map_err(|e| Error::io(e, dir))?;
+            let cell = CellCounts {
+                cb: records[i].cb,
+                n_reads: (j - i) as u64,
+                entries,
+            };
+            (cell, reads, exact)
+        })
+        .collect();
+
+    let mut cells = Vec::with_capacity(per_cell.len());
+    for (cell, reads, exact) in per_cell {
+        counts.reads += reads;
+        counts.exact += exact;
+        counts.cells += u64::from(!cell.entries.is_empty());
+        counts.umis += cell.entries.iter().map(|&(_, c)| c).sum::<u64>();
+        cells.push(cell);
     }
-
-    write_file(matrix_path, gzip, |w| {
-        writeln!(w, "%%MatrixMarket matrix coordinate integer general")
-            .map_err(|e| Error::io(e, matrix_path))?;
-        writeln!(w, "%").map_err(|e| Error::io(e, matrix_path))?;
-        writeln!(w, "{n_junctions} {n_barcodes} {nnz}").map_err(|e| Error::io(e, matrix_path))?;
-        let mut r =
-            std::fs::File::open(body_tmp.path()).map_err(|e| Error::io(e, body_tmp.path()))?;
-        std::io::copy(&mut r, w).map_err(|e| Error::io(e, matrix_path))?;
-        Ok(())
-    })?;
-    counts.nnz = nnz;
-    Ok(counts)
-}
-
-/// What the SJ matrix counted: its entries, the records whose junction is a
-/// row (STAR's counted SJ "reads", one per junction), their UMIs, and the
-/// cells with any.
-#[derive(Debug, Default)]
-struct SjCounts {
-    nnz: usize,
-    reads: u64,
-    /// Of `reads`, those with an exactly matched barcode.
-    exact: u64,
-    umis: u64,
-    cells: u64,
-}
-
-/// `Features.stats` and `Summary.csv` of a feature without cell calling (SJ,
-/// Velocyto), with its counting-stage figures added.
-fn write_feature_stats_and_summary(
-    dir: &Path,
-    name: &str,
-    run: &SummaryContext<'_>,
-    stats: &crate::solo::FeatureStats,
-) -> Result<(), Error> {
-    use crate::solo::FeatureStats as F;
-    let values: Vec<u64> = (0..F::NAMES.len()).map(|i| stats.get(i)).collect();
-    write_stats_file(&dir.join("Features.stats"), &F::NAMES, &values)?;
-    write_summary(&dir.join("Summary.csv"), name, run, stats, None)
+    (cells, counts)
 }
 
 /// STAR's `countVelocyto` (`SoloFeature_countVelocyto.cpp`): the counts of
@@ -2156,7 +1482,7 @@ fn write_feature_stats_and_summary(
 /// - A molecule whose transcripts span more than one gene is dropped; the
 ///   others are spliced, unspliced or ambiguous by STAR's model flags
 ///   (`:95-136`, [`velocyto_status`]).
-fn count_velocyto(
+pub(crate) fn count_velocyto(
     records: &crate::solo::VelocytoRecords,
     read_info: &[crate::solo::ReadInfo],
     model: &crate::solo::GeneModel,
@@ -2222,43 +1548,39 @@ fn count_velocyto(
     out
 }
 
-/// Write the three Velocyto matrices for the cells `column` numbers (1-based
-/// column, `None` to leave a cell out), as STAR's `outputResults` does: each
-/// (cell, gene) row appears once in every matrix, zeros included, since the
-/// three share one `countCellGeneUMI` row per gene. Returns the entries per
-/// matrix.
-fn write_velocyto_matrices(
+/// `countVelocyto` adds only the UMIs and cells to the Velocyto feature's
+/// stats (`SoloFeature_countVelocyto.cpp:144-145`).
+pub(crate) fn record_velocyto_stats(
+    st: &crate::solo::FeatureStats,
     counts: &[(u32, u32, [u32; 3])],
-    column: impl Fn(u32) -> Option<u32>,
-    dir: &Path,
-    n_genes: usize,
-    n_columns: usize,
-    gzip: bool,
-) -> Result<[usize; 3], Error> {
-    let names = ["spliced.mtx", "unspliced.mtx", "ambiguous.mtx"];
-    let mut bodies: [Vec<u8>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-    let mut nnz = [0usize; 3];
-    for &(cb, gene, c) in counts {
-        let Some(col) = column(cb) else {
-            continue;
-        };
-        for k in 0..3 {
-            let _ = writeln!(bodies[k], "{} {} {}", gene + 1, col, c[k]);
-            nnz[k] += 1;
-        }
-    }
-    for (k, body) in bodies.iter().enumerate() {
-        let path = dir.join(names[k]);
-        write_file(&path, gzip, |w| {
-            writeln!(w, "%%MatrixMarket matrix coordinate integer general")
-                .map_err(|e| Error::io(e, &path))?;
-            writeln!(w, "%").map_err(|e| Error::io(e, &path))?;
-            writeln!(w, "{n_genes} {n_columns} {}", nnz[k]).map_err(|e| Error::io(e, &path))?;
-            w.write_all(body).map_err(|e| Error::io(e, &path))?;
-            Ok(())
-        })?;
-    }
-    Ok(nnz)
+) {
+    use crate::solo::FeatureStats as F;
+    st.add(
+        F::YES_UMIS,
+        counts
+            .iter()
+            .map(|&(_, _, c)| u64::from(c.iter().sum::<u32>()))
+            .sum(),
+    );
+    let mut cells: Vec<u32> = counts.iter().map(|&(cb, _, _)| cb).collect();
+    cells.dedup();
+    st.add(F::YES_CELL_BARCODES, cells.len() as u64);
+}
+
+/// Velocyto's filtered cells: the Gene feature's called cells that Velocyto
+/// detected, i.e. that a read with a Velocyto record matched
+/// (`SoloFeature_cellFiltering.cpp:16-30`), cb-ascending.
+pub(crate) fn velocyto_called(
+    records: &crate::solo::VelocytoRecords,
+    gene_called: &[u32],
+) -> Vec<u32> {
+    let mut cells: Vec<u32> = gene_called
+        .iter()
+        .copied()
+        .filter(|&cb| records.detected(cb))
+        .collect();
+    cells.sort_unstable();
+    cells
 }
 
 /// CellRanger-style positional mapping bins over uniquely-mapped reads.
@@ -2302,55 +1624,27 @@ pub(crate) fn fmt_double(v: f64) -> String {
     }
 }
 
-/// Write a STAR stats file: `Barcodes.stats` or `<feature>/Features.stats`
-/// (`statsOut`, one `setw(50)` name and `setw(15)` value per line).
-fn write_stats_file(path: &Path, names: &[&str], values: &[u64]) -> Result<(), Error> {
-    let text: String = names
-        .iter()
-        .zip(values)
-        .map(|(n, &v)| crate::solo::whitelist::stats_line(n, v))
-        .collect();
-    std::fs::write(path, text).map_err(|e| Error::io(e, path))
-}
-
-/// `Solo.out/Barcodes.stats` (`Solo::processAndOutput`).
-pub fn write_barcode_stats(
-    ctx: &SoloContext,
-    params: &crate::params::Parameters,
-) -> Result<(), Error> {
-    let solo_dir = params
-        .solo_out_file_names
-        .first()
-        .cloned()
-        .unwrap_or_else(|| "Solo.out/".to_string());
-    let dir = params.output_path(&solo_dir);
-    std::fs::create_dir_all(&dir).map_err(|e| Error::io(e, &dir))?;
-    write_stats_file(
-        &dir.join("Barcodes.stats"),
-        &crate::solo::BarcodeStats::NAMES,
-        &ctx.stats.values(),
-    )
-}
-
 /// The called-cell figures of one gene feature (`SoloFeature_cellFiltering.cpp:75-125`).
-struct CellSummary {
-    n_cells: u64,
-    reads_in_cells: u64,
-    mean_reads: u64,
-    median_reads: u64,
-    umis_in_cells: u64,
-    mean_umis: u64,
-    median_umis: u64,
-    mean_genes: u64,
-    median_genes: u64,
-    genes_detected: u64,
+#[derive(Clone, Copy, Debug)]
+pub struct CellSummary {
+    pub n_cells: u64,
+    pub reads_in_cells: u64,
+    pub mean_reads: u64,
+    pub median_reads: u64,
+    pub umis_in_cells: u64,
+    pub mean_umis: u64,
+    pub median_umis: u64,
+    pub mean_genes: u64,
+    pub median_genes: u64,
+    /// Features with a count in any called cell ([`genes_in_cells`]).
+    pub genes_detected: u64,
 }
 
 impl CellSummary {
     /// STAR's arithmetic: integer means, and the element at `nCells/2` for the
     /// medians, of the called cells' reads and genes sorted ascending, and of
     /// every barcode's UMIs sorted descending for the UMI median.
-    fn new(cells: &[CellStat], called: &[u32], genes_detected: u64) -> Self {
+    pub(crate) fn new(cells: &[CellStat], called: &[u32], genes_detected: u64) -> Self {
         let called: std::collections::HashSet<u32> = called.iter().copied().collect();
         let inc: Vec<&CellStat> = cells.iter().filter(|c| called.contains(&c.cb)).collect();
         let n = inc.len() as u64;
@@ -2392,459 +1686,160 @@ impl CellSummary {
     }
 }
 
-/// Run-wide inputs of every feature's `Summary.csv`.
-struct SummaryContext<'a> {
+/// Features with a nonzero count in any of the `called` cells, from 0-based
+/// `(feature, cb, count)` triplets.
+pub(crate) fn genes_in_cells(
+    triplets: impl Iterator<Item = Result<(u32, u32, u32), Error>>,
+    called: &[u32],
+) -> Result<u64, Error> {
+    let called: std::collections::HashSet<u32> = called.iter().copied().collect();
+    let mut genes = std::collections::HashSet::new();
+    for t in triplets {
+        let (g, cb, c) = t?;
+        if c != 0 && called.contains(&cb) {
+            genes.insert(g);
+        }
+    }
+    Ok(genes.len() as u64)
+}
+
+/// Run-wide inputs of every feature's `Summary.csv`, collected once per run
+/// and shared across features and output formats.
+pub(crate) struct SummaryContext<'a> {
     n_reads: u64,
     mapped_unique: u64,
     mapped_multi: u64,
     barcodes: &'a crate::solo::BarcodeStats,
     rna_q30: (u64, u64),
     multimappers: bool,
+    /// The positional (exonic/intronic/…) split, available only when both Gene
+    /// and GeneFull ran — otherwise there is nothing to compare them against.
+    region: Option<RegionFunnel>,
 }
 
-/// `<feature>/Summary.csv`, STAR's `SoloFeature::statsOutput`
-/// (`SoloFeature_statsOutput.cpp:6-85`).
-fn write_summary(
-    path: &Path,
-    feature: &str,
-    run: &SummaryContext<'_>,
-    stats: &crate::solo::FeatureStats,
-    cells: Option<&CellSummary>,
-) -> Result<(), Error> {
-    use crate::solo::FeatureStats as F;
-    use std::fmt::Write as _;
-    let n = run.n_reads as f64;
-    let ratio = |num: u64, den: u64| num as f64 / den as f64;
-    let mut out = String::new();
-    let mut row = |k: &str, v: String| {
-        let _ = writeln!(out, "{k},{v}");
-    };
-    row("Number of Reads", run.n_reads.to_string());
-    row(
-        "Reads With Valid Barcodes",
-        fmt_double(1.0 - (run.barcodes.invalid() + stats.invalid()) as f64 / n),
-    );
-    row(
-        "Sequencing Saturation",
-        fmt_double(
-            1.0 - ratio(
-                stats.get(F::YES_UMIS),
-                stats.get(F::YES_SUB_WL_MATCH_UNIQUE_FEATURE),
+impl<'a> SummaryContext<'a> {
+    pub(crate) fn collect(
+        ctx: &'a SoloContext,
+        params: &crate::params::Parameters,
+        align_stats: &crate::stats::AlignmentStats,
+    ) -> Self {
+        use std::sync::atomic::Ordering;
+        // `--soloCellRangerSummary Yes` only (a rustar-aligner extension): the
+        // funnel needs both the Gene and GeneFull overlaps.
+        let have_funnel = ctx.features.contains(&crate::solo::SoloFeature::Gene)
+            && ctx.features.contains(&crate::solo::SoloFeature::GeneFull);
+        Self {
+            n_reads: align_stats.total_reads.load(Ordering::Relaxed),
+            mapped_unique: align_stats.uniquely_mapped.load(Ordering::Relaxed),
+            mapped_multi: align_stats.multi_mapped.load(Ordering::Relaxed),
+            barcodes: &ctx.stats,
+            rna_q30: (
+                ctx.rna_q30[0].load(Ordering::Relaxed),
+                ctx.rna_q30[1].load(Ordering::Relaxed),
             ),
-        ),
-    );
-    let (q30, total) = run.barcodes.q30();
-    row("Q30 Bases in CB+UMI", fmt_double(ratio(q30, total)));
-    row(
-        "Q30 Bases in RNA read",
-        fmt_double(ratio(run.rna_q30.0, run.rna_q30.1)),
-    );
-    row(
-        "Reads Mapped to Genome: Unique+Multiple",
-        fmt_double((run.mapped_unique + run.mapped_multi) as f64 / n),
-    );
-    row(
-        "Reads Mapped to Genome: Unique",
-        fmt_double(run.mapped_unique as f64 / n),
-    );
-    row(
-        &format!("Reads Mapped to {feature}: Unique+Multiple {feature}"),
-        if run.multimappers {
-            fmt_double(stats.get(F::YES_WL_MATCH) as f64 / n)
-        } else {
-            "NoMulti".to_string()
-        },
-    );
-    row(
-        &format!("Reads Mapped to {feature}: Unique {feature}"),
-        fmt_double(stats.get(F::YES_SUB_WL_MATCH_UNIQUE_FEATURE) as f64 / n),
-    );
-    if let Some(c) = cells {
-        row("Estimated Number of Cells", c.n_cells.to_string());
-        row(
-            &format!("Unique Reads in Cells Mapped to {feature}"),
-            c.reads_in_cells.to_string(),
-        );
-        row(
-            "Fraction of Unique Reads in Cells",
-            fmt_double(ratio(
-                c.reads_in_cells,
-                stats.get(F::YES_SUB_WL_MATCH_UNIQUE_FEATURE),
-            )),
-        );
-        row("Mean Reads per Cell", c.mean_reads.to_string());
-        row("Median Reads per Cell", c.median_reads.to_string());
-        row("UMIs in Cells", c.umis_in_cells.to_string());
-        row("Mean UMI per Cell", c.mean_umis.to_string());
-        row("Median UMI per Cell", c.median_umis.to_string());
-        row(
-            &format!("Mean {feature} per Cell"),
-            c.mean_genes.to_string(),
-        );
-        row(
-            &format!("Median {feature} per Cell"),
-            c.median_genes.to_string(),
-        );
-        row(
-            &format!("Total {feature} Detected"),
-            c.genes_detected.to_string(),
-        );
-    }
-    std::fs::write(path, out).map_err(|e| Error::io(e, path))?;
-    Ok(())
-}
-
-/// `<feature>/UMIperCellSorted.txt`: every barcode's UMIs, descending, up to
-/// the first zero (`SoloFeature_statsOutput.cpp:74-82`).
-fn write_umi_per_cell_sorted(path: &Path, cells: &[CellStat]) -> Result<(), Error> {
-    use std::fmt::Write as _;
-    let mut umis: Vec<u64> = cells.iter().map(|c| c.n_umis).filter(|&u| u > 0).collect();
-    umis.sort_unstable_by(|a, b| b.cmp(a));
-    let mut out = String::new();
-    for u in umis {
-        let _ = writeln!(out, "{u}");
-    }
-    std::fs::write(path, out).map_err(|e| Error::io(e, path))
-}
-
-/// Genes with a count in any of the `called` cells, read off the streamed
-/// matrix body (`gene+1 cb+1 count` lines).
-fn genes_in_cells(body: &tempfile::NamedTempFile, called: &[u32]) -> Result<u64, Error> {
-    use std::io::BufRead;
-    let called: std::collections::HashSet<u32> = called.iter().map(|&c| c + 1).collect();
-    let f = std::fs::File::open(body.path()).map_err(|e| Error::io(e, body.path()))?;
-    let mut genes = std::collections::HashSet::new();
-    for line in std::io::BufReader::new(f).lines() {
-        let line = line.map_err(|e| Error::io(e, body.path()))?;
-        let mut it = line.split_ascii_whitespace();
-        if let (Some(g), Some(cb), Some(c)) = (it.next(), it.next(), it.next())
-            && c != "0"
-            && cb.parse::<u32>().is_ok_and(|cb| called.contains(&cb))
-        {
-            genes.insert(g.to_string());
+            multimappers: !MultiMethod::parse_list(&params.solo_multi_mappers).is_empty(),
+            region: ctx
+                .region_stats
+                .as_ref()
+                .filter(|_| have_funnel)
+                .map(|r| RegionFunnel {
+                    exonic: r.exonic.load(Ordering::Relaxed),
+                    intronic: r.intronic.load(Ordering::Relaxed),
+                    intergenic: r.intergenic.load(Ordering::Relaxed),
+                    antisense: r.antisense.load(Ordering::Relaxed),
+                }),
         }
     }
-    Ok(genes.len() as u64)
-}
 
-/// Write the CellRanger-style positional mapping funnel (exonic / intronic /
-/// intergenic + antisense, as fractions of total reads) to a SEPARATE additional
-/// file, so the faithful STARsolo `Summary.csv` is never altered by this rustar
-/// extension. Only emitted when both `Gene` and `GeneFull` run (the exonic/intronic
-/// split needs both queries).
-fn write_cellranger_summary(
-    path: &Path,
-    total_reads: u64,
-    mapped_unique: u64,
-    region: RegionFunnel,
-) -> Result<(), Error> {
-    let frac = |num: u64| -> f64 {
-        if total_reads == 0 {
+    /// `num` as a fraction of all input reads.
+    fn frac(&self, num: u64) -> f64 {
+        if self.n_reads == 0 {
             0.0
         } else {
-            num as f64 / total_reads as f64
+            num as f64 / self.n_reads as f64
         }
-    };
-    use std::fmt::Write as _;
-    let mut out = String::new();
-    let mut row = |k: &str, v: String| {
-        let _ = writeln!(out, "{k},{v}");
-    };
-    row("Number of Reads", total_reads.to_string());
-    row(
-        "Reads Mapped to Genome: Unique",
-        format!("{:.6}", frac(mapped_unique)),
-    );
-    row(
-        "Reads Mapped Confidently to Exonic Regions",
-        format!("{:.6}", frac(region.exonic)),
-    );
-    row(
-        "Reads Mapped Confidently to Intronic Regions",
-        format!("{:.6}", frac(region.intronic)),
-    );
-    row(
-        "Reads Mapped Confidently to Intergenic Regions",
-        format!("{:.6}", frac(region.intergenic)),
-    );
-    row(
-        "Reads Mapped Antisense to Gene",
-        format!("{:.6}", frac(region.antisense)),
-    );
-    std::fs::write(path, out).map_err(|e| Error::io(e, path))?;
-    Ok(())
-}
-
-/// `features.tsv`: `gene_id <TAB> gene_name <TAB> <field3>` (CellRanger v3
-/// layout).
-///
-/// `field3` is `--soloOutFormatFeaturesGeneField3`, whose STAR default is
-/// `Gene Expression`. The sentinel `-` drops the column, giving the two-column
-/// form some downstream tools expect.
-fn write_features(
-    path: &Path,
-    gene_ids: &[String],
-    gene_names: &[String],
-    field3: &str,
-    gzip: bool,
-) -> Result<(), Error> {
-    // CellRanger v3 layout: gene_id <TAB> gene_name <TAB> "Gene Expression".
-    // STAR uses the GTF gene_name (--sjdbGTFtagExonParentGeneName, default
-    // gene_name) for column 2, falling back to gene_id when absent — that
-    // fallback is already baked into `gene_names`.
-    write_file(path, gzip, |w| {
-        for (id, name) in gene_ids.iter().zip(gene_names.iter()) {
-            if field3 == "-" {
-                writeln!(w, "{id}\t{name}")
-            } else {
-                writeln!(w, "{id}\t{name}\t{field3}")
-            }
-            .map_err(|e| Error::io(e, path))?;
-        }
-        Ok(())
-    })?;
-    Ok(())
-}
-
-/// Unpack `cb` into `line` (with trailing newline) and write it.
-fn write_one_barcode(
-    w: &mut dyn std::io::Write,
-    whitelist: &CbWhitelist,
-    cb: u32,
-    line: &mut Vec<u8>,
-    path: &Path,
-) -> Result<(), Error> {
-    line.clear();
-    whitelist.unpack_barcode_into(cb, line);
-    line.push(b'\n');
-    w.write_all(line).map_err(|e| Error::io(e, path))
-}
-
-/// `barcodes.tsv`: full whitelist in sorted order (matches the raw matrix
-/// columns). Lists millions of lines, so the writer is buffered and the barcode
-/// is unpacked into a reused scratch buffer (no per-line allocation).
-fn write_barcodes(path: &Path, whitelist: &CbWhitelist, n: usize, gzip: bool) -> Result<(), Error> {
-    let len = whitelist.barcode_len();
-    write_file(path, gzip, |w| {
-        let mut line: Vec<u8> = Vec::with_capacity(len + 1);
-        for i in 0..n {
-            write_one_barcode(w, whitelist, i as u32, &mut line, path)?;
-        }
-        Ok(())
-    })?;
-    Ok(())
-}
-
-/// `barcodes.tsv` for the filtered matrix: only the called-cell barcodes, in the
-/// same (cb-ascending) order as the filtered matrix columns.
-fn write_barcodes_subset(
-    path: &Path,
-    whitelist: &CbWhitelist,
-    cbs: &[u32],
-    gzip: bool,
-) -> Result<(), Error> {
-    let len = whitelist.barcode_len();
-    write_file(path, gzip, |w| {
-        let mut line: Vec<u8> = Vec::with_capacity(len + 1);
-        for &cb in cbs {
-            write_one_barcode(w, whitelist, cb, &mut line, path)?;
-        }
-        Ok(())
-    })?;
-    Ok(())
-}
-
-/// `--runMode soloCellFiltering <raw dir> <output prefix>`: cell-call an
-/// existing raw count matrix without aligning anything.
-///
-/// STAR `SoloFeature_loadRawMatrix.cpp` plus the same `--soloCellFilter` used
-/// at the end of a solo run. The point of the mode is that cell calling is a
-/// decision about a matrix, not about reads: re-calling with different
-/// parameters should not mean re-aligning, and a matrix produced elsewhere
-/// should be callable too.
-pub fn run_cell_filtering(params: &crate::params::Parameters) -> anyhow::Result<()> {
-    let raw_dir = Path::new(&params.run_mode_in[1]);
-    let out_prefix = &params.run_mode_in[2];
-
-    let find = |base: &str| -> Result<PathBuf, Error> {
-        for name in [base.to_string(), format!("{base}.gz")] {
-            let p = raw_dir.join(&name);
-            if p.exists() {
-                return Ok(p);
-            }
-        }
-        Err(Error::Parameter(format!(
-            "{}: no {base} (or {base}.gz) in the raw matrix directory",
-            raw_dir.display()
-        )))
-    };
-
-    let barcodes = read_first_column(&find("barcodes.tsv")?)?;
-    let features_path = find("features.tsv")?;
-    let matrix_path = find("matrix.mtx")?;
-
-    // Stream the matrix into the same temp-body form the align path produces,
-    // so the filters below are the identical code rather than a second
-    // implementation that can drift from it.
-    let mut body = tempfile::NamedTempFile::new().map_err(|e| Error::io(e, raw_dir))?;
-    let mut totals: HashMap<u32, (u64, u32)> = HashMap::default();
-    let mut n_features = 0usize;
-    {
-        let mut out = std::io::BufWriter::new(body.as_file_mut());
-        let reader = open_maybe_gz(&matrix_path)?;
-        let mut header_seen = false;
-        for line in reader.lines() {
-            let line = line.map_err(|e| Error::io(e, &matrix_path))?;
-            if line.starts_with('%') {
-                continue;
-            }
-            let mut fields = line.split_whitespace();
-            let (Some(first), Some(second), Some(third)) =
-                (fields.next(), fields.next(), fields.next())
-            else {
-                continue;
-            };
-            if !header_seen {
-                // `<features> <barcodes> <entries>`
-                n_features = first.parse().unwrap_or(0);
-                header_seen = true;
-                continue;
-            }
-            let (gene, cb, count) = (
-                first.parse::<u32>().unwrap_or(0),
-                second.parse::<u32>().unwrap_or(0),
-                third.parse::<f64>().unwrap_or(0.0),
-            );
-            if gene == 0 || cb == 0 {
-                continue;
-            }
-            // Counts can be real-valued in a multimapper matrix; the cell
-            // filters work on UMI totals, so round rather than refuse.
-            let count = count.round().max(0.0) as u64;
-            let e = totals.entry(cb - 1).or_insert((0, 0));
-            e.0 += count;
-            e.1 += 1;
-            writeln!(out, "{gene} {cb} {count}").map_err(|e| Error::io(e, raw_dir))?;
-        }
-        out.flush().map_err(|e| Error::io(e, raw_dir))?;
-    }
-    if n_features == 0 {
-        return Err(Error::Parameter(format!(
-            "{}: no MatrixMarket header, so the matrix shape is unknown",
-            matrix_path.display()
-        ))
-        .into());
     }
 
-    let mut cells: Vec<CellStat> = totals
-        .iter()
-        .map(|(&cb, &(n_umis, n_genes))| CellStat {
-            cb,
-            n_reads: n_umis,
-            n_umis,
-            n_genes,
+    /// The CellRanger positional funnel, when both Gene and GeneFull ran.
+    pub(crate) fn cellranger_summary(&self) -> Option<CellRangerSummary> {
+        let r = self.region?;
+        Some(CellRangerSummary {
+            n_reads: self.n_reads,
+            frac_mapped_genome_unique: self.frac(self.mapped_unique),
+            frac_exonic: self.frac(r.exonic),
+            frac_intronic: self.frac(r.intronic),
+            frac_intergenic: self.frac(r.intergenic),
+            frac_antisense: self.frac(r.antisense),
         })
-        .collect();
-    cells.sort_unstable_by_key(|c| c.cb);
-    log::info!(
-        "soloCellFiltering: {} barcodes with counts, {n_features} features",
-        cells.len()
-    );
-
-    let called = if params
-        .solo_cell_filter
-        .first()
-        .is_some_and(|m| m == "EmptyDrops_CR")
-    {
-        Some(emptydrops_called(
-            &cells,
-            &body,
-            n_features,
-            &params.solo_cell_filter,
-        )?)
-    } else {
-        called_cells(&cells, &params.solo_cell_filter)
-    };
-    let Some(cbs) = called.filter(|c| !c.is_empty()) else {
-        log::warn!("soloCellFiltering: no cells called; writing nothing");
-        return Ok(());
-    };
-
-    let out_dir = Path::new(out_prefix);
-    let (dir, prefix): (&Path, &str) = if out_prefix.ends_with('/') {
-        (out_dir, "")
-    } else {
-        (
-            out_dir.parent().unwrap_or_else(|| Path::new(".")),
-            out_dir.file_name().and_then(|s| s.to_str()).unwrap_or(""),
-        )
-    };
-    std::fs::create_dir_all(dir).map_err(|e| Error::io(e, dir))?;
-
-    let remap: HashMap<u32, u32> = cbs
-        .iter()
-        .enumerate()
-        .map(|(i, &cb)| (cb, i as u32 + 1))
-        .collect();
-
-    let bc_path = dir.join(format!("{prefix}barcodes.tsv"));
-    let mut bc = String::new();
-    for &cb in &cbs {
-        let Some(name) = barcodes.get(cb as usize) else {
-            continue;
-        };
-        bc.push_str(name);
-        bc.push('\n');
     }
-    std::fs::write(&bc_path, bc).map_err(|e| Error::io(e, &bc_path))?;
-
-    let feat_path = dir.join(format!("{prefix}features.tsv"));
-    std::fs::copy(&features_path, &feat_path).map_err(|e| Error::io(e, &feat_path))?;
-
-    let mtx_path = dir.join(format!("{prefix}matrix.mtx"));
-    let nnz = finalize_matrix(
-        &body,
-        &mtx_path,
-        false,
-        n_features,
-        cbs.len(),
-        0,
-        Some(&remap),
-    )?;
-    log::info!(
-        "soloCellFiltering: {} cells, {nnz} entries -> {}",
-        cbs.len(),
-        dir.display()
-    );
-    Ok(())
 }
 
-/// First whitespace-separated column of a (possibly gzipped) file.
-fn read_first_column(path: &Path) -> Result<Vec<String>, Error> {
-    let reader = open_maybe_gz(path)?;
-    let mut out = Vec::new();
-    for line in reader.lines() {
-        let line = line.map_err(|e| Error::io(e, path))?;
-        if let Some(first) = line.split_whitespace().next() {
-            out.push(first.to_string());
+/// The `Summary.csv` statistics for one feature, before any formatting
+/// (STAR's `SoloFeature::statsOutput`, `SoloFeature_statsOutput.cpp:6-85`):
+/// fractions are raw ratios, counts are counts. The MTX writer renders these
+/// as STAR does; the scverse writer stores them as they are.
+#[derive(Clone, Copy, Debug)]
+pub struct FeatureSummary {
+    /// Reads in the input (all barcodes, mapped or not).
+    pub n_reads: u64,
+    pub frac_valid_barcodes: f64,
+    pub saturation: f64,
+    pub q30_cb_umi: f64,
+    pub q30_rna: f64,
+    pub frac_mapped_genome_unique_multi: f64,
+    pub frac_mapped_genome_unique: f64,
+    /// `None` without `--soloMultiMappers` (STAR prints `NoMulti`).
+    pub frac_mapped_feature_unique_multi: Option<f64>,
+    pub frac_mapped_feature_unique: f64,
+    /// The called-cell block; `None` for `--soloCellFilter None` and for the
+    /// features without cell calling (SJ, Velocyto).
+    pub cells: Option<CellSummary>,
+    /// `cells.reads_in_cells` over the feature's counted unique reads.
+    pub frac_reads_in_cells: Option<f64>,
+}
+
+impl FeatureSummary {
+    pub(crate) fn new(
+        run: &SummaryContext<'_>,
+        stats: &crate::solo::FeatureStats,
+        cells: Option<CellSummary>,
+    ) -> Self {
+        use crate::solo::FeatureStats as F;
+        // STAR divides by zero here and prints `-nan` / `inf`; so do we.
+        let n = run.n_reads as f64;
+        let ratio = |num: u64, den: u64| num as f64 / den as f64;
+        let unique = stats.get(F::YES_SUB_WL_MATCH_UNIQUE_FEATURE);
+        let (q30, total) = run.barcodes.q30();
+        Self {
+            n_reads: run.n_reads,
+            frac_valid_barcodes: 1.0 - (run.barcodes.invalid() + stats.invalid()) as f64 / n,
+            saturation: 1.0 - ratio(stats.get(F::YES_UMIS), unique),
+            q30_cb_umi: ratio(q30, total),
+            q30_rna: ratio(run.rna_q30.0, run.rna_q30.1),
+            frac_mapped_genome_unique_multi: (run.mapped_unique + run.mapped_multi) as f64 / n,
+            frac_mapped_genome_unique: run.mapped_unique as f64 / n,
+            frac_mapped_feature_unique_multi: run
+                .multimappers
+                .then(|| stats.get(F::YES_WL_MATCH) as f64 / n),
+            frac_mapped_feature_unique: unique as f64 / n,
+            frac_reads_in_cells: cells.map(|c| ratio(c.reads_in_cells, unique)),
+            cells,
         }
     }
-    Ok(out)
 }
 
-/// Open a file, transparently decompressing `.gz`.
-fn open_maybe_gz(path: &Path) -> Result<Box<dyn BufRead>, Error> {
-    let file = std::fs::File::open(path).map_err(|e| Error::io(e, path))?;
-    if path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("gz"))
-    {
-        Ok(Box::new(BufReader::new(flate2::read::MultiGzDecoder::new(
-            file,
-        ))))
-    } else {
-        Ok(Box::new(BufReader::new(file)))
-    }
+/// The `CellRanger.summary.csv` statistics, before formatting: the positional
+/// funnel as raw fractions of all input reads.
+#[derive(Clone, Copy, Debug)]
+pub struct CellRangerSummary {
+    /// Reads in the input (all barcodes, mapped or not).
+    pub n_reads: u64,
+    pub frac_mapped_genome_unique: f64,
+    pub frac_exonic: f64,
+    pub frac_intronic: f64,
+    pub frac_intergenic: f64,
+    /// Uniquely-mapped reads landing on a gene's opposite strand.
+    pub frac_antisense: f64,
 }
 
 #[cfg(test)]
@@ -3001,6 +1996,61 @@ mod tests {
         let empty: HashMap<u32, f64> = HashMap::default();
         let pu0 = distribute_multi(MultiMethod::PropUnique, &empty, &mols);
         assert!((pu0[&0] - 0.5).abs() < 1e-9 && (pu0[&1] - 0.5).abs() < 1e-9);
+    }
+
+    #[cfg(feature = "scverse-out")]
+    #[test]
+    fn cells_to_csr_rows_are_whitelist_barcodes() {
+        let cells = vec![
+            CellCounts {
+                cb: 1,
+                n_reads: 3,
+                entries: vec![(0, 2), (2, 1)],
+            },
+            CellCounts {
+                cb: 3,
+                n_reads: 1,
+                entries: vec![(1, 1)],
+            },
+        ];
+        // 5 whitelist barcodes: rows 0, 2 and 4 have no counts at all.
+        let csr = cells_to_csr(&cells, 5, 3).expect("valid csr");
+        assert_eq!((csr.nrows(), csr.ncols()), (5, 3));
+        let t: Vec<_> = csr.triplet_iter().map(|(r, c, &v)| (r, c, v)).collect();
+        assert_eq!(t, vec![(1, 0, 2), (1, 2, 1), (3, 1, 1)]);
+    }
+
+    #[cfg(feature = "scverse-out")]
+    #[test]
+    fn multi_matrices_csr() {
+        // 4 whitelist barcodes × 3 genes. Cell 1: gene 0 = 4 unique. Cell 3: gene 2 = 1.
+        let unique =
+            CsrMatrix::try_from_csr_data(4, 3, vec![0, 0, 1, 1, 2], vec![0, 2], vec![4u64, 1])
+                .expect("valid csr");
+        // Cell 1: one ambiguous molecule (two records, same UMI) over {0,1}.
+        let mk = |cb, umi, genes: &[u32]| crate::solo::MultiGeneRecord {
+            cb,
+            umi,
+            genes: genes.to_vec(),
+        };
+        let multi = vec![mk(1, 42, &[0, 1]), mk(1, 42, &[1])];
+
+        let methods = [MultiMethod::Uniform, MultiMethod::PropUnique];
+        let out: Vec<_> = multi_matrices(&unique, &multi, &methods)
+            .collect::<Result<Vec<_>, _>>()
+            .expect("valid matrices");
+        assert_eq!(out.len(), 2);
+
+        // Uniform: cell 1 gets +0.5 on genes 0 and 1; cell 3 unchanged.
+        let (m, uni) = &out[0];
+        assert_eq!(*m, MultiMethod::Uniform);
+        let t: Vec<_> = uni.triplet_iter().map(|(r, c, &v)| (r, c, v)).collect();
+        assert_eq!(t, vec![(1, 0, 4.5), (1, 1, 0.5), (3, 2, 1.0)]);
+
+        // PropUnique: all weight to gene 0 (gene 1 has no unique counts).
+        let (_, pu) = &out[1];
+        let t: Vec<_> = pu.triplet_iter().map(|(r, c, &v)| (r, c, v)).collect();
+        assert_eq!(t, vec![(1, 0, 5.0), (3, 2, 1.0)]);
     }
 
     #[test]
