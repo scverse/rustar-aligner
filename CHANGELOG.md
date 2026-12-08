@@ -35,6 +35,7 @@ Sections commonly used: Features, Bug fixes, Other changes.
 
 ### Other changes
 
+- MSRV raised from Rust 1.89 to 1.91.
 - Third-party notices completed. `LICENSES/` gains the licences of code
   ported from DegNorm (MIT) and David Elworthy's `sgt.h` via STAR (BSD
   2-clause), and of libc++ (Apache 2.0 with LLVM Exceptions), whose random
@@ -62,7 +63,7 @@ Sections commonly used: Features, Bug fixes, Other changes.
   direct `noodles-bgzf` dependency exists only to enable its `libdeflate`
   feature; bumping one without the other puts two copies in the tree, and
   noodles then writes BAM through the copy without libdeflate. BAM output is
-  byte-identical before and after. (0.117 needs Rust 1.91, above the 1.89 MSRV.)
+  byte-identical before and after. (0.117 needs Rust 1.91.)
 
 - Production genome indexing now enables caps-sa 0.7's bounded geometric LCP
   memoization through its stable policy API. On the complete ruSTAR-shaped
