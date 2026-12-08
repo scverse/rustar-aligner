@@ -242,7 +242,7 @@ See [ROADMAP.md](ROADMAP.md) for the plan and [DIVERGENCE.md](DIVERGENCE.md) for
 
 ## Building from Source
 
-Requires Rust 2024 edition (rustc 1.89+).
+Requires Rust 2024 edition (rustc 1.91+).
 
 ```bash
 cargo build --release       # Release build
