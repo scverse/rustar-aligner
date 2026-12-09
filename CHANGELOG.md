@@ -49,6 +49,13 @@ Sections commonly used: Features, Bug fixes, Other changes.
 
 ### Other changes
 
+- Faster alignment, with unchanged output. The stitcher backtracks on one
+  transcript instead of cloning it at each branch, and caches flank
+  extensions in windows of 25 or more seeds. The junction scan copies its
+  bases into buffers and stops once no later position can win. Transcript
+  dedup compares CIGAR operations without formatting strings, and the
+  splice-junction database uses `FxHashMap`. The PR (#346) has the
+  measurements.
 - MSRV raised from Rust 1.89 to 1.91.
 - Third-party notices completed. `LICENSES/` gains the licences of code
   ported from DegNorm (MIT) and David Elworthy's `sgt.h` via STAR (BSD
