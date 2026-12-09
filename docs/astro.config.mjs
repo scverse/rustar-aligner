@@ -12,21 +12,22 @@ export default defineConfig({
         src: './src/assets/rustar-icon.svg',
       },
       favicon: '/favicon.svg',
-      head: [
-        { tag: 'link', attrs: { rel: 'preconnect', href: 'https://fonts.googleapis.com' } },
-        { tag: 'link', attrs: { rel: 'preconnect', href: 'https://fonts.gstatic.com', crossorigin: '' } },
-        {
-          tag: 'link',
-          attrs: {
-            rel: 'stylesheet',
-            href: 'https://fonts.googleapis.com/css2?family=Archivo+Narrow:wght@400;500;600;700&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500;700&display=swap',
-          },
-        },
-      ],
       components: {
         Header: './src/components/Header.astro',
       },
-      customCss: ['./src/styles/custom.css'],
+      customCss: [
+        '@fontsource/archivo-narrow/400.css',
+        '@fontsource/archivo-narrow/500.css',
+        '@fontsource/archivo-narrow/600.css',
+        '@fontsource/archivo-narrow/700.css',
+        '@fontsource/inter/400.css',
+        '@fontsource/inter/500.css',
+        '@fontsource/inter/600.css',
+        '@fontsource/jetbrains-mono/400.css',
+        '@fontsource/jetbrains-mono/500.css',
+        '@fontsource/jetbrains-mono/700.css',
+        './src/styles/custom.css',
+      ],
       social: [
         {
           icon: 'github',
