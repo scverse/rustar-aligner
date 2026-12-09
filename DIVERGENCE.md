@@ -321,8 +321,7 @@ rustar-aligner uses an in-tree splitmix64 (`src/rng.rs`) rather than the `rand` 
 
 These are **not** deliberate divergences. They are the differences `test/parity_suite.sh` finds, kept here so that each one is fixed or explained before v0.2.0 (README, *Comparison with STAR 2.7.11b*). Read names are from that suite's datasets.
 
-- **STARsolo `GeneFull` multi-mappers.** With `--soloMultiMappers`, STAR counts one multi-gene read whose barcode needed 1MM_multi correction, and rustar-aligner drops it (`UniqueAndMult-*.mtx`, one `Features.stats` line).
-- **STARsolo `SJ` with `--soloUMIdedup 1MM_CR`.** STAR collapses 4 more SJ UMIs than rustar-aligner on the mouse chr19 fixture (SJ `matrix.mtx`, `Features.stats`, `Summary.csv`).
+- **STARsolo multi-gene UMIs (`--soloMultiMappers`).** Found by reading STAR's source; the parity suite's mouse chr19 runs do not show it. For each UMI of a cell's gene-ambiguous reads, STAR keeps only the genes that every read of that UMI maps to, and a UMI whose genes have nothing in common is not counted. With `--soloUMIfiltering`, STAR also skips a gene-ambiguous UMI whose sequence is already among the cell's unique-gene UMIs (`SoloFeature_collapseUMIall.cpp:289-340`). rustar-aligner takes the union of the genes of the UMI's reads and skips no UMI (`build_multi_matrices` in `src/solo/count.rs`). When the reads of one UMI map to different gene sets, the molecule is spread over more genes than STAR spreads it over, and with `--soloUMIfiltering` a UMI STAR skips is counted. This changes `UniqueAndMult-*.mtx` only.
 
 ---
 
