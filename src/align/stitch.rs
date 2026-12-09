@@ -1415,8 +1415,15 @@ fn stitch_align_in_place(
         // ELSE fallback to wa.read_pos causes over-extension when the first exon was
         // built from a later seed (e.g. pos=86) — the extlen must be computed using
         // STAR's formula (signed) even when wa.sa_pos < first_exon.genome_start.
+        // Under end-to-end extension of this mate's start STAR passes
+        // DEF_readSeqLengthMax instead (`stitchAlignToTranscript.cpp:390`): the
+        // extension runs to the read start or the mate spacer, so `wa.read_pos`
+        // is the same bound.
         let first_exon = &new_wt.exons[0];
-        let extlen = {
+        let extend_to_end = scorer.align_ends_type.ext[ext_frag(wa.mate_id)][1];
+        let extlen = if extend_to_end {
+            wa.read_pos
+        } else {
             let raw = (wa.sa_pos as i64) - (first_exon.genome_start as i64)
                 + (first_exon.read_start as i64);
             if raw > 0 {
@@ -1439,7 +1446,7 @@ fn stitch_align_in_place(
             scorer.p_mm_max,
             index,
             cluster.is_reverse,
-            scorer.align_ends_type.ext[ext_frag(wa.mate_id)][1],
+            extend_to_end,
         );
         if left_ext.max_score == EXTEND_TO_END_KILL {
             return false;

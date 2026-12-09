@@ -201,6 +201,37 @@ fn a_mate_ending_on_the_chromosome_end_cannot_be_extended_into_a_pair() {
     }
 }
 
+/// Mate 2 starts one base before mate 1 and its seed starts after a mismatch.
+/// Under EndToEnd STAR extends mate 2's start to the read start
+/// (`stitchAlignToTranscript.cpp:390`, `DEF_readSeqLengthMax`), so the pair
+/// protrudes and is not reported. In local mode the extension stops at mate 1's
+/// start and the protruding base is clipped.
+#[test]
+fn a_mate_starting_before_its_pair_is_extended_to_its_start() {
+    let g = genome();
+    let mate1 = &g[2000..2090];
+    let protruding = reverse_complement(&mutated(&g[1999..2099], &[3]));
+    let (local, _) = run(&[mate1, &protruding], &[]);
+    assert_eq!(
+        local,
+        [
+            record(99, 2001, "90M", 185, 1),
+            record(147, 2001, "1S99M", 185, 1),
+        ]
+    );
+    assert!(end_to_end_pair(mate1, &protruding).is_empty());
+
+    // Starting level with mate 1, it maps end to end.
+    let level = reverse_complement(&mutated(&g[2000..2100], &[3]));
+    assert_eq!(
+        end_to_end_pair(mate1, &level),
+        [
+            record(99, 2001, "90M", 186, 1),
+            record(147, 2001, "100M", 186, 1),
+        ]
+    );
+}
+
 #[test]
 fn one_sided_modes_extend_only_their_inner_end() {
     let (m1, m2) = pair(&LAST_FOUR, &FIRST_FOUR);
