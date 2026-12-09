@@ -13,6 +13,25 @@ Sections commonly used: Features, Bug fixes, Other changes.
 
 ### Bug fixes
 
+- The four alignment residuals of DIVERGENCE.md §5 are fixed. On the parity
+  suite's yeast (10k and 100k, SE and PE, chimeric, `--outSAMunmapped
+  Within`), human chr21 (SE, PE) and fusion runs, alignments, `SJ.out.tab`
+  and `Log.final.out` now match STAR 2.7.11b, mate order included.
+  - `nM` is STAR's mismatch count as accumulated while stitching, not a
+    recount of the final alignment. The two differ when a junction scan moves
+    a junction back over bases already counted as mismatches against the
+    intron: STAR counts them again and keeps both counts.
+  - The two mates of a pair are written in STAR's order: the one on the
+    forward strand first, so mate 2 leads when mate 1 is reverse. Every
+    paired alignment was mate 1 first before, about half of STAR's.
+  - A pair whose two alignments share their mate positions but place an
+    indel or junction differently inside one mate is no longer collapsed to
+    one alignment. The extra mate-2 dedup that did it is gone; STAR's window
+    dedup compares the whole pair.
+  - A read is dropped as "other" when a window full of anchors receives one
+    more align, whatever that align is (STAR's
+    `MARKER_TOO_MANY_ANCHORS_PER_WINDOW`). A non-anchor arriving there was
+    skipped instead, so the read could map or count as "too short".
 - The two STARsolo residuals of DIVERGENCE.md §5 are fixed. On the parity
   suite's mouse chr19 runs every `Solo.out` file matches STAR 2.7.11b.
   - STARsolo `--soloMultiMappers EM` is STAR's EM: it starts from the unique
@@ -30,6 +49,7 @@ Sections commonly used: Features, Bug fixes, Other changes.
 
 ### Other changes
 
+- MSRV raised from Rust 1.89 to 1.91.
 - Third-party notices completed. `LICENSES/` gains the licences of code
   ported from DegNorm (MIT) and David Elworthy's `sgt.h` via STAR (BSD
   2-clause), and of libc++ (Apache 2.0 with LLVM Exceptions), whose random
@@ -57,7 +77,7 @@ Sections commonly used: Features, Bug fixes, Other changes.
   direct `noodles-bgzf` dependency exists only to enable its `libdeflate`
   feature; bumping one without the other puts two copies in the tree, and
   noodles then writes BAM through the copy without libdeflate. BAM output is
-  byte-identical before and after. (0.117 needs Rust 1.91, above the 1.89 MSRV.)
+  byte-identical before and after. (0.117 needs Rust 1.91.)
 
 - Production genome indexing now enables caps-sa 0.7's bounded geometric LCP
   memoization through its stable policy API. On the complete ruSTAR-shaped

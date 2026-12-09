@@ -918,7 +918,9 @@ fn fmt_real(v: f64) -> String {
 /// `--soloMultiMappers` methods. Re-reads the raw matrix body (per-cell unique
 /// counts, cb-ascending) and merges each cell with its gene-ambiguous molecules
 /// (deduplicated by UMI, gene set = union). Cells present only in multi records
-/// (no unique gene) are skipped.
+/// (no unique gene) are counted too. STAR keeps the intersection of the genes
+/// of a UMI's reads and, with `--soloUMIfiltering`, skips UMIs already counted
+/// unique (`SoloFeature_collapseUMIall.cpp:289-340`); see DIVERGENCE.md §5.
 #[allow(clippy::too_many_arguments)]
 fn build_multi_matrices(
     raw_body: &tempfile::NamedTempFile,

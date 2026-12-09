@@ -321,10 +321,7 @@ rustar-aligner uses an in-tree splitmix64 (`src/rng.rs`) rather than the `rand` 
 
 These are **not** deliberate divergences. They are the differences `test/parity_suite.sh` finds, kept here so that each one is fixed or explained before v0.2.0 (README, *Comparison with STAR 2.7.11b*). Read names are from that suite's datasets.
 
-- **`nM` and mate order on multi-mapping pairs.** Human chr21 `ERR188021.1648513` and `ERR188021.1662773`, plus 21 pairs of the fusion set (e.g. `fustut00000271e5`, `fustut00000282b2`). The loci, CIGARs, `AS` and MAPQ match STAR's. On some alignments `nM` is 1–2 lower than STAR's, and in 11 of the 21 fusion pairs the mates are written in the opposite order.
-- **Same-span alignments collapsed.** Fusion set `fustut000009a03e`, `fustut000009a03f`, `fustut0000167ff6`. STAR keeps two alignments with the same mate positions but different indel or splice placement inside one mate; rustar-aligner keeps one, so `NH` is one lower.
-- **A pair STAR leaves unmapped.** Human chr21 `ERR188021.1789477`: rustar-aligner maps it to 10 loci (`AS` 136, spliced), adding 2 lines to `SJ.out.tab`.
-- **Unmapped-read category.** Some unmapped reads are counted as "too short" in `Log.final.out` (and `uT:1`), where STAR has "other" (`uT:0`): yeast 100k PE 1 (`ERR12389696.13360341`), human chr21 PE 17, fusion 73. For the yeast pair, STAR builds no alignment window, while rustar-aligner builds one, aligns 31 points and rejects it as too short.
+- **STARsolo multi-gene UMIs (`--soloMultiMappers`).** Found by reading STAR's source; the parity suite's mouse chr19 runs do not show it. For each UMI of a cell's gene-ambiguous reads, STAR keeps only the genes that every read of that UMI maps to, and a UMI whose genes have nothing in common is not counted. With `--soloUMIfiltering`, STAR also skips a gene-ambiguous UMI whose sequence is already among the cell's unique-gene UMIs (`SoloFeature_collapseUMIall.cpp:289-340`). rustar-aligner takes the union of the genes of the UMI's reads and skips no UMI (`build_multi_matrices` in `src/solo/count.rs`). When the reads of one UMI map to different gene sets, the molecule is spread over more genes than STAR spreads it over, and with `--soloUMIfiltering` a UMI STAR skips is counted. This changes `UniqueAndMult-*.mtx` only.
 
 ---
 
