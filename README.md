@@ -164,7 +164,7 @@ In the default run every file matches: raw and filtered matrices, `barcodes.tsv`
 
 ### Residual differences
 
-The parity suite finds no differences beyond those described above. One difference is known from STAR's source and is not yet ported: how STARsolo groups the genes of a multi-gene UMI for `--soloMultiMappers`. It is tracked to be fixed before v0.2.0; see [DIVERGENCE.md §5](DIVERGENCE.md#5-known-residual-single-read-differences).
+The parity suite finds no differences beyond those described above. Two are known and not yet ported: how STARsolo groups the genes of a multi-gene UMI for `--soloMultiMappers`, and, with `--alignEndsType EndToEnd`, how STAR keeps a transcript stopped by a chromosome edge (this changes the unmapped category of a few reads in `Log.final.out`). Both are tracked to be fixed before v0.2.0; see [DIVERGENCE.md §5](DIVERGENCE.md#5-known-residual-single-read-differences).
 
 ### Speed and memory
 
