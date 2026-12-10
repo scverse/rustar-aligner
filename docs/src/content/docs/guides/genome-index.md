@@ -9,7 +9,7 @@ The index format is **identical to STAR's**. An index built with rustar-aligner 
 
 ## Minimal command
 
-```bash
+```bash placeholder="/path/to/genome_index"
 rustar-aligner --runMode genomeGenerate \
   --genomeDir /path/to/genome_index \
   --genomeFastaFiles /path/to/genome.fa
@@ -21,7 +21,7 @@ The `--genomeDir` directory must exist, but it should be empty (or contain a pre
 
 For real-world genomes with GTF annotations:
 
-```bash
+```bash placeholder="/path/to/genome_index"
 rustar-aligner --runMode genomeGenerate \
   --runThreadN 16 \
   --genomeDir /path/to/genome_index \

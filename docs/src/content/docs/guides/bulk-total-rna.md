@@ -39,7 +39,7 @@ transcriptome BAM.
 
 ## Unspliced targets in the transcriptome BAM
 
-```bash
+```bash {5-6} placeholder="/path/to/genome_index"
 rustar-aligner \
   --genomeDir /path/to/genome_index \
   --readFilesIn reads_1.fq.gz reads_2.fq.gz \

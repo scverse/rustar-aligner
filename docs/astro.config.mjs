@@ -1,6 +1,10 @@
 // @ts-check
 import { defineConfig } from 'astro/config';
 import starlight from '@astrojs/starlight';
+import codeblocks, { linksValidatorExclude } from 'starlight-codeblocks';
+import starlightLinksValidator from 'starlight-links-validator';
+import starlightLlmsTxt from 'starlight-llms-txt';
+import starlightPageActions from 'starlight-page-actions';
 
 export default defineConfig({
   site: 'https://scverse.org',
@@ -13,8 +17,26 @@ export default defineConfig({
       },
       favicon: '/favicon.svg',
       components: {
+        Footer: './src/components/Footer.astro',
+        Head: './src/components/Head.astro',
         Header: './src/components/Header.astro',
       },
+      plugins: [
+        codeblocks(),
+        starlightLlmsTxt({
+          projectName: 'rustar-aligner',
+          description:
+            'rustar-aligner is a Rust reimplementation of the STAR RNA-seq aligner. It takes the same --camelCase command-line parameters as STAR, uses the same defaults and writes the same SAM/BAM, splice junction, gene count and log output files.',
+          promote: ['index*', 'getting-started/**'],
+          demote: ['about/**'],
+        }),
+        // No baseUrl, so that starlight-llms-txt alone writes llms.txt.
+        starlightPageActions({
+          prompt: 'Read {url}, a page from the rustar-aligner docs (a Rust reimplementation of the STAR RNA-seq aligner), so that I can ask questions about it.',
+          actions: { chatgpt: true, claude: true, markdown: true },
+        }),
+        starlightLinksValidator({ exclude: linksValidatorExclude }),
+      ],
       customCss: [
         '@fontsource/archivo-narrow/400.css',
         '@fontsource/archivo-narrow/500.css',

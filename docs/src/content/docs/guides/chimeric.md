@@ -11,7 +11,7 @@ rustar-aligner uses STAR's two chimeric detectors, ported as written; which one 
 
 Chimeric detection is **off by default** (`--chimSegmentMin 0`). Enable it by setting a minimum chimeric segment length — STAR's recommended starting value is `12`:
 
-```bash
+```bash {5} placeholder="/path/to/genome_index"
 rustar-aligner \
   --genomeDir /path/to/genome_index \
   --readFilesIn reads_1.fq.gz reads_2.fq.gz \

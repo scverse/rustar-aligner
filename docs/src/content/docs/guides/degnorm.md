@@ -35,10 +35,10 @@ indexing it, and re-reading it: computing the coverage curves themselves.
 
 ## Phase 1: capture coverage
 
-```bash
+```bash {7} placeholder="/path/to/genome_index"
 for sample in ctrl1 ctrl2 treat1 treat2; do
   rustar-aligner \
-    --genomeDir /path/to/index \
+    --genomeDir /path/to/genome_index \
     --readFilesIn ${sample}.fastq.gz \
     --readFilesCommand zcat \
     --quantMode GeneCounts \
@@ -73,7 +73,7 @@ human GENCODE. Yeast or a chromosome-scale index costs a few megabytes.
 
 ## Phase 2: fit the model
 
-```bash
+```bash {2-5}
 rustar-aligner \
   --degNormCoverageFiles out/ctrl1_GeneCoverage.out.bin \
                          out/ctrl2_GeneCoverage.out.bin \

@@ -5,7 +5,7 @@ description: Align FASTQ read from a pipe or a download, without writing it to d
 
 `--readFilesIn` accepts anything that can be opened and read from start to end: FIFOs, process substitution and `/dev/stdin`, plain or compressed. The reads are never written to disk and the output is the same as from a file.
 
-```bash
+```bash {2-3} placeholder="/path/to/genome_index"
 rustar-aligner --runMode alignReads --genomeDir /path/to/genome_index \
   --readFilesIn <(curl -sSf https://example.org/r1.fastq.gz) \
                 <(curl -sSf https://example.org/r2.fastq.gz)
