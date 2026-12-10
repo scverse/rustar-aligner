@@ -66,6 +66,11 @@ Sections commonly used: Features, Bug fixes, Other changes.
   every transcript of the merged read is split back into mates and rescored,
   not only the best ones.
 
+- `--alignMatesGapMax` limits the gap between the mates, as in STAR, not the
+  fragment span. A pair with mates at 33713 and 33997 (gap 184) was reported
+  unmapped "too short" under `--alignMatesGapMax 300`; STAR maps it. A pair
+  is also flagged proper (0x2) whatever its span.
+
 ### Other changes
 
 - Faster alignment, with unchanged output. The stitcher backtracks on one
