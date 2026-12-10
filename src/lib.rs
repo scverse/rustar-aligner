@@ -795,6 +795,23 @@ fn apply_rg_per_file(
     }
 }
 
+/// [`crate::io::sam::restore_read_letters`] over a batch's genomic and
+/// transcriptome records; `letters(i)` are the `i`-th read's mates' raw letters.
+fn restore_letters_batch<'a>(
+    out: &mut BatchOut<AlignmentBatchResults>,
+    letters: impl Fn(usize) -> (Option<&'a [u8]>, Option<&'a [u8]>),
+) {
+    for (i, res) in out.iter_mut().enumerate() {
+        let (m1, m2) = letters(i);
+        if let Ok(o) = res
+            && (m1.is_some() || m2.is_some())
+        {
+            crate::io::sam::restore_read_letters(&mut o.sam_records.records, m1, m2);
+            crate::io::sam::restore_read_letters(&mut o.transcriptome_records.records, m1, m2);
+        }
+    }
+}
+
 /// Flag every record of a read whose FASTQ name has the Illumina filter flag
 /// `n:Y:` as not passing quality control (0x200), mapped or not, as STAR does
 /// (`ReadAlign_outputTranscriptSAM.cpp:27,91`, `ReadAlign_alignBAM.cpp:146,198`).
@@ -1371,7 +1388,7 @@ struct AlignmentBatchResults {
     /// Transcriptome-space SAM records for `--quantMode TranscriptomeSAM`.
     /// Empty unless that mode is enabled.
     transcriptome_records: TrRecords,
-    /// Unmapped reads for `--outReadsUnmapped Fastx` (name, encoded_seq, qual).
+    /// Unmapped reads for `--outReadsUnmapped Fastx` (name, letters, qual).
     /// mate1 file (also used for SE). Empty unless that mode is enabled.
     unmapped_mate1: Vec<(String, Vec<u8>, Vec<u8>)>,
     /// Unmapped mate2 reads (PE only). Empty unless outReadsUnmapped=Fastx.
@@ -2609,7 +2626,7 @@ fn align_reads_single_end<W: AlignmentWriter + ?Sized>(
                                     read.filter_flag,
                                     "",
                                 ),
-                                read.sequence.clone(),
+                                read.letters(),
                                 read.quality.clone(),
                             )]
                         } else {
@@ -2821,7 +2838,7 @@ fn align_reads_single_end<W: AlignmentWriter + ?Sized>(
                                 read.filter_flag,
                                 "",
                             ),
-                            read.sequence.clone(),
+                            read.letters(),
                             read.quality.clone(),
                         )]
                     } else {
@@ -2840,6 +2857,7 @@ fn align_reads_single_end<W: AlignmentWriter + ?Sized>(
                     })
                 })
                 .collect();
+            restore_letters_batch(&mut out, |i| (batch[i].raw_letters.as_deref(), None));
             apply_qc_fail_batch(
                 params,
                 &mut out,
@@ -3174,6 +3192,15 @@ fn align_reads_solo<W: AlignmentWriter + ?Sized>(
                             Ok(SoloReadProduct::new(buffer, outcome))
                         })
                         .collect();
+                    for (i, res) in out.iter_mut().enumerate() {
+                        if let Ok(o) = res {
+                            crate::io::sam::restore_read_letters(
+                                &mut o.sam_records.records,
+                                batch[i].cdna.raw_letters.as_deref(),
+                                None,
+                            );
+                        }
+                    }
                     apply_qc_fail_batch(
                         params,
                         &mut out,
@@ -3465,6 +3492,15 @@ fn align_reads_solo_pe<W: AlignmentWriter + ?Sized>(
                             Ok(SoloReadProduct::new(buffer, outcome))
                         })
                         .collect();
+                    for (i, res) in out.iter_mut().enumerate() {
+                        if let Ok(o) = res {
+                            crate::io::sam::restore_read_letters(
+                                &mut o.sam_records.records,
+                                batch[i].mate1.raw_letters.as_deref(),
+                                batch[i].mate2.raw_letters.as_deref(),
+                            );
+                        }
+                    }
                     apply_qc_fail_batch(
                         params,
                         &mut out,
@@ -3675,12 +3711,12 @@ fn align_reads_paired_end<W: AlignmentWriter + ?Sized>(
                             (
                                 vec![(
                                     fastx_name1,
-                                    paired_read.mate1.sequence.clone(),
+                                    paired_read.mate1.letters(),
                                     paired_read.mate1.quality.clone(),
                                 )],
                                 vec![(
                                     fastx_name2,
-                                    paired_read.mate2.sequence.clone(),
+                                    paired_read.mate2.letters(),
                                     paired_read.mate2.quality.clone(),
                                 )],
                             )
@@ -3939,12 +3975,12 @@ fn align_reads_paired_end<W: AlignmentWriter + ?Sized>(
                             (
                                 vec![(
                                     fastx_name1,
-                                    paired_read.mate1.sequence.clone(),
+                                    paired_read.mate1.letters(),
                                     paired_read.mate1.quality.clone(),
                                 )],
                                 vec![(
                                     fastx_name2,
-                                    paired_read.mate2.sequence.clone(),
+                                    paired_read.mate2.letters(),
                                     paired_read.mate2.quality.clone(),
                                 )],
                             )
@@ -3967,6 +4003,12 @@ fn align_reads_paired_end<W: AlignmentWriter + ?Sized>(
                     })
                 })
                 .collect();
+            restore_letters_batch(&mut out, |i| {
+                (
+                    batch[i].mate1.raw_letters.as_deref(),
+                    batch[i].mate2.raw_letters.as_deref(),
+                )
+            });
             apply_qc_fail_batch(
                 params,
                 &mut out,

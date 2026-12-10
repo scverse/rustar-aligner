@@ -116,6 +116,13 @@ Sections commonly used: Features, Bug fixes, Other changes.
   SAM flag 0x200 (not passing quality control) on all its records, mapped or
   unmapped, and on both mates (from mate 1's name), in SAM, BAM and
   `Aligned.toTranscriptome.out.bam`, as STAR does. It was never set.
+- SEQ keeps the read's own letters, as STAR does: lowercase bases and IUPAC
+  codes other than N (`R`, `y`, ...) were written as uppercase `ACGTN`. On
+  the reverse strand they are reverse complemented with their case, as
+  STAR's `revComplementNucleotides`. BAM keeps the IUPAC codes (its 4-bit
+  code has no case). `Unmapped.out.mate*` has the read's letters too, for
+  FASTQ and FASTA input. Reads in plain `ACGTN`, the usual case, take no
+  extra work.
 
 ### Other changes
 
