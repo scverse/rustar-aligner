@@ -12,11 +12,17 @@
   },
   "dependencies": {
     "@astrojs/starlight": "^0.43.2",
+    "@fontsource/archivo-narrow": "^5.3.1",
+    "@fontsource/inter": "^5.3.1",
+    "@fontsource/jetbrains-mono": "^5.3.1",
     "astro": "^7.4.13",
     "sharp": "^0.35.6"
   },
   "packageManager": "pnpm@10.33.2",
   "pnpm": {
-    "onlyBuiltDependencies": ["esbuild", "sharp"]
+    "onlyBuiltDependencies": [
+      "esbuild",
+      "sharp"
+    ]
   }
 }
