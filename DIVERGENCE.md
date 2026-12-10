@@ -171,6 +171,18 @@ A rustar-aligner extension with no STAR equivalent, off by default (`No`). With 
 
 **Source.** `src/solo/count.rs` (`write_cellranger_summary`), `src/solo/gene.rs` (`Region`).
 
+### 1.9 A chimeric candidate with no junction to place is rejected
+
+**Needs maintainer sign-off.**
+
+**What STAR does.** When the trailing segment's first block ends before the leading segment's last block starts, `jRmax` is clamped to 0 and the new block length `roStart1+L-roStart0-jRbest-1` (`ReadAlign_chimericDetectionOld.cpp:154-155`, `:253-256`; the same formula in `ChimericAlign_chimericStitching.cpp`) is negative in a `uint`, so it wraps. STAR 2.7.11b then stops with a bus error (exit 138) on a read pair with `--chimMultimapNmax 20 --chimJunctionOverhangMin 1`, where rustar-aligner on `main` stalled in `place()` on the same wrapped length. A block that ends exactly where the other starts gets length 0, which STAR keeps.
+
+**What rustar-aligner does.** It rejects only the negative case, reports no chimera for it, and carries on with exit 0. The length-0 case is kept, as in STAR, and the overhang filters decide it.
+
+**Why.** A run should not die on one read, and there is no STAR output to match. Stopping with an error instead would be a one-line change.
+
+**Source.** `src/chimeric/detect.rs` (`place`).
+
 ---
 
 ## 2. Cases where rustar-aligner outperforms STAR
@@ -322,6 +334,7 @@ rustar-aligner uses an in-tree splitmix64 (`src/rng.rs`) rather than the `rand` 
 These are **not** deliberate divergences. They are the differences `test/parity_suite.sh` finds, kept here so that each one is fixed or explained before v0.2.0 (README, *Comparison with STAR 2.7.11b*). Read names are from that suite's datasets.
 
 - **`--alignEndsType EndToEnd`: transcripts stopped by a chromosome edge, and the score floor.** When an end-to-end extension reaches a chromosome edge, STAR's `extendAlign` returns a score of -999999999 and a mismatch count over the limit (`extendAlign.cpp:24-31`), and the transcript stays in the window. The window score is then floored at 0 whenever `--scoreGenomicLengthLog2scale` is not 0, as by default (`stitchWindowAligns.cpp:221-225`), so the transcript is kept with score 0 and later fails the mismatch filter. rustar-aligner drops such a transcript while stitching and floors the score only for the merged read of `--peOverlapNbasesMin`. Alignments are the same on the yeast 10k runs; what changes is which unmapped category a read lands in: with `--alignEndsType EndToEnd` on yeast 10k PE, 1 read is "too short" in `Log.final.out` where STAR has "other", most likely for this reason (not traced). A first attempt at keeping these transcripts for every read moved many reads between the two categories, so the port needs care.
+- **Tags and signal for single-mate alignments of a pair.** When any alignment of a pair has only one mate mapped, rustar-aligner writes none of the read's records with WASP `vW`/`vA`/`vG`, `--outSAMsplicingStatus` `sp` or STARsolo gene tags (`GX`, `GN`, ...), and `--outWigType bedGraph` counts only its alignments with both mates (`align_reads_paired_end` and `align_reads_solo_pe` in `src/lib.rs`, marked `shortcut:`). STAR is expected to tag and count them like any other alignment; this has not yet been compared with STAR's output. Paired alignments and reads with no single-mate alignment are not affected.
 - **STARsolo multi-gene UMIs (`--soloMultiMappers`).** Found by reading STAR's source; the parity suite's mouse chr19 runs do not show it. For each UMI of a cell's gene-ambiguous reads, STAR keeps only the genes that every read of that UMI maps to, and a UMI whose genes have nothing in common is not counted. With `--soloUMIfiltering`, STAR also skips a gene-ambiguous UMI whose sequence is already among the cell's unique-gene UMIs (`SoloFeature_collapseUMIall.cpp:289-340`). rustar-aligner takes the union of the genes of the UMI's reads and skips no UMI (`build_multi_matrices` in `src/solo/count.rs`). When the reads of one UMI map to different gene sets, the molecule is spread over more genes than STAR spreads it over, and with `--soloUMIfiltering` a UMI STAR skips is counted. This changes `UniqueAndMult-*.mtx` only.
 
 ---

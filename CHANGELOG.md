@@ -13,6 +13,12 @@ Sections commonly used: Features, Bug fixes, Other changes.
 
 ### Bug fixes
 
+- A pair with one aligned mate is no longer reported as one unique location. Single-mate
+  alignments now compete with pairs for the score range, the primary and `NH`, and pass the
+  same `mappedFilter` and `--outFilterMultimapNmax` checks: a mate in a 3-copy repeat gets
+  `NH:3 MAPQ:1` on all 3 copies. The unmapped mate's record is written only under
+  `--outSAMunmapped Within`, after the read's alignments; `Within KeepPairs` writes one after
+  each single-mate alignment. `NH` of a pair also counts alignments past `--outSAMmultNmax`.
 - The four alignment residuals of DIVERGENCE.md §5 are fixed. On the parity
   suite's yeast (10k and 100k, SE and PE, chimeric, `--outSAMunmapped
   Within`), human chr21 (SE, PE) and fusion runs, alignments, `SJ.out.tab`
@@ -60,6 +66,22 @@ Sections commonly used: Features, Bug fixes, Other changes.
   every transcript of the merged read is split back into mates and rescored,
   not only the best ones.
 
+- `--alignMatesGapMax` limits the gap between the mates, as in STAR, not the
+  fragment span. A pair with mates at 33713 and 33997 (gap 184) was reported
+  unmapped "too short" under `--alignMatesGapMax 300`; STAR maps it. A pair
+  is also flagged proper (0x2) whatever its span.
+- Window bins are capped by the index's `genomeChrBinNbits`, as in STAR. The
+  cap was skipped when `--alignIntronMax` and `--alignMatesGapMax` were both 0,
+  and read the command-line value rather than the index's, so genomes of many
+  small contigs lost reads as "too short" and reported repeats as unique. The
+  bin size now also uses STAR's integer divisions (`--alignIntronMax 1450`
+  gives 8, not 9).
+- Chimeric detection no longer hangs on one read. `place()` turned a negative
+  block length into a huge one when the trailing segment ended before the
+  leading segment's last block (seen with `--chimJunctionOverhangMin 1`). Such
+  a candidate is now rejected. STAR crashes on the same read (DIVERGENCE.md
+  §1.9).
+
 ### Other changes
 
 - Faster alignment, with unchanged output. The stitcher backtracks on one
@@ -70,6 +92,11 @@ Sections commonly used: Features, Bug fixes, Other changes.
   splice-junction database uses `FxHashMap`. The PR (#346) has the
   measurements.
 - MSRV raised from Rust 1.89 to 1.91.
+- `test/parity_suite.sh` runs on macOS. It called GNU `time -f`, compared a
+  padded `wc -l` count, and passed `zcat`, which on macOS reads only `.Z`
+  files: both tools read 0 reads, exited 0, and every comparison came out
+  "identical". It now times with Python, uses `gzcat` where it exists, and
+  `parity_compare.py` warns when either tool read 0 reads.
 - Third-party notices completed. `LICENSES/` gains the licences of code
   ported from DegNorm (MIT) and David Elworthy's `sgt.h` via STAR (BSD
   2-clause), and of libc++ (Apache 2.0 with LLVM Exceptions), whose random
