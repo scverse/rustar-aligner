@@ -9,7 +9,7 @@ This walks through the minimum needed to run rustar-aligner end-to-end. If you a
 
 You need to do this once per reference genome.
 
-```bash
+```bash placeholder="/path/to/genome_index"
 rustar-aligner --runMode genomeGenerate \
   --genomeDir /path/to/genome_index \
   --genomeFastaFiles /path/to/genome.fa
@@ -17,7 +17,7 @@ rustar-aligner --runMode genomeGenerate \
 
 For a human genome you'll typically also pass a GTF file and tune the SA index parameter:
 
-```bash
+```bash {5-6} placeholder="/path/to/genome_index"
 rustar-aligner --runMode genomeGenerate \
   --runThreadN 16 \
   --genomeDir /path/to/genome_index \
@@ -30,7 +30,7 @@ See the [genome index guide](/rustar-aligner/guides/genome-index/) for the full 
 
 ## 2. Align reads (single-end)
 
-```bash
+```bash placeholder="/path/to/genome_index"
 rustar-aligner \
   --genomeDir /path/to/genome_index \
   --readFilesIn reads.fq \
@@ -45,7 +45,7 @@ This writes `sample_Aligned.out.sam` plus `sample_Log.final.out`, `sample_SJ.out
 
 Pass two files to `--readFilesIn`:
 
-```bash
+```bash {3} placeholder="/path/to/genome_index"
 rustar-aligner \
   --genomeDir /path/to/genome_index \
   --readFilesIn reads_1.fq reads_2.fq \
@@ -55,7 +55,7 @@ rustar-aligner \
 
 ## 4. Get a sorted BAM directly
 
-```bash
+```bash {4} placeholder="/path/to/genome_index"
 rustar-aligner \
   --genomeDir /path/to/genome_index \
   --readFilesIn reads.fq \
@@ -69,7 +69,7 @@ The output is `sample_Aligned.sortedByCoord.out.bam`. Pass `BAM Unsorted` instea
 
 Use `--readFilesCommand zcat` to decompress on the fly:
 
-```bash
+```bash {4} placeholder="/path/to/genome_index"
 rustar-aligner \
   --genomeDir /path/to/genome_index \
   --readFilesIn reads_1.fq.gz reads_2.fq.gz \
