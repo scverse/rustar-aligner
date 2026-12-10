@@ -343,7 +343,7 @@ rustar-aligner uses an in-tree splitmix64 (`src/rng.rs`) rather than the `rand` 
 
 ### 4.7 Details of running `--readFilesCommand`
 
-**What STAR does.** Joins the values with three spaces (`Parameters_readFilesInit.cpp`) and writes, for each mate, one script holding the command line and the file name in double quotes, once per file, which the default shell runs (`Parameters_openReadsFiles.cpp`). It first refuses a read file it cannot open, even if the command would not read it. So the shell expands a `$`, a backtick or a `\` in the name, and a `"` ends the quotes. `--sysShell` chooses the shell.
+**What STAR does.** Joins the values with three spaces, with `-` meaning no command (`Parameters_readFilesInit.cpp:142-149`), and writes, for each mate, one script holding the command line and the file name in double quotes, once per file (`Parameters_openReadsFiles.cpp:40-70`, the quoted name at `:70`), which the default shell runs (`:83-93`). It first refuses a read file it cannot open, even if the command would not read it (`:58-66`). So the shell expands a `$`, a backtick or a `\` in the name, and a `"` ends the quotes. `--sysShell` chooses the shell.
 
 **What rustar-aligner does.** Same command line and same shell, with these differences. The file name reaches the command through the environment variable `RUSTAR_READ_FILE`, so it stays literal. Each file gets its own shell, so a variable or a `cd` in the command does not carry over to the next file. A read file that cannot be opened is left for the command to report: `gzip -dc` on a missing file fails the run (4.6), while a command that ignores its file name still runs. `--sysShell` is not accepted, as `tests/parameter_surface.rs` records. On Windows, which STAR does not support, the shell is `sh` from `PATH`, and is required: without one, the run stops with a message.
 
@@ -351,7 +351,7 @@ rustar-aligner uses an in-tree splitmix64 (`src/rng.rs`) rather than the `rand` 
 
 **Impact.** Names that STAR expands or breaks on work here: measured with 2.7.11b, `--readFilesCommand 'gzip -dc'` on a file named `cost$HOME.gz` exits 0 with no records, where rustar-aligner maps all reads. A command that relies on state from the previous file's run, or a run on a missing file with a command that ignores its argument, behaves differently; neither is a use STAR documents. Alignment output for a run that succeeds in both does not change.
 
-**Source.** `FastqReader::open_with_command` in `src/io/fastq.rs`; `join_read_files_command` in `src/params/mod.rs`.
+**Source.** `FastqReader::open_with_command` in `src/io/fastq.rs`; `join_read_files_command` in `src/params/mod.rs`. STAR: `Parameters_readFilesInit.cpp:142-149`, `Parameters_openReadsFiles.cpp:40-93`.
 
 ## 5. Known residual single-read differences
 
