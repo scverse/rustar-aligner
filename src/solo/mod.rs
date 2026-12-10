@@ -2270,6 +2270,7 @@ mod tests {
             sequence: seq.bytes().map(encode_base).collect(),
             quality: qual.bytes().collect(),
             file_index: 0,
+            filter_flag: b'N',
         }
     }
 
@@ -2771,6 +2772,7 @@ mod tests {
             sequence: seq.bytes().map(encode_base).collect(),
             quality: vec![b'I'; seq.len()],
             file_index: 0,
+            filter_flag: b'N',
         };
         // Default: exactly CB+UMI = 26 bases.
         let checked = BarcodeReadLength {
@@ -2911,6 +2913,7 @@ mod tests {
             sequence: vec![2, 2, 2, 2, 0, 1, 2, 3, 3, 3, 3, 3],
             quality: vec![b'I'; 12],
             file_index: 0,
+            filter_flag: b'N',
         };
         let bc = layout.extract(&read).expect("adapter present");
         assert_eq!(bc.cb_seq, vec![2, 2, 2, 2]);
@@ -2922,6 +2925,7 @@ mod tests {
             sequence: vec![1, 1, 2, 2, 2, 2, 0, 1, 2, 3, 3, 3, 3, 3],
             quality: vec![b'I'; 14],
             file_index: 0,
+            filter_flag: b'N',
         };
         let bc = layout.extract(&read).expect("adapter present, shifted");
         assert_eq!(bc.cb_seq, vec![2, 2, 2, 2]);
@@ -2933,6 +2937,7 @@ mod tests {
             sequence: vec![2, 2, 2, 2, 0, 1, 2, 0, 3, 3, 3, 3],
             quality: vec![b'I'; 12],
             file_index: 0,
+            filter_flag: b'N',
         };
         assert!(layout.extract(&read).is_ok());
 
@@ -2943,6 +2948,7 @@ mod tests {
             sequence: vec![2; 12],
             quality: vec![b'I'; 12],
             file_index: 0,
+            filter_flag: b'N',
         };
         assert_eq!(layout.extract(&read), Err(BarcodeMiss::NoAdapter));
     }
@@ -3020,6 +3026,7 @@ mod tests {
             sequence: vec![2; 12],
             quality: vec![b'I'; 12],
             file_index: 0,
+            filter_flag: b'N',
         };
         assert_eq!(layout.extract(&read), Err(BarcodeMiss::NoAdapter));
     }
@@ -3050,6 +3057,7 @@ mod tests {
             sequence: vec![0, 1, 2, 3, 3, 3, 3],
             quality: vec![b'I'; 7],
             file_index: 0,
+            filter_flag: b'N',
         };
         assert_eq!(layout.extract(&read), Err(BarcodeMiss::NoCb));
     }
