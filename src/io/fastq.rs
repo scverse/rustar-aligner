@@ -151,6 +151,15 @@ impl Drop for CommandOutput {
     }
 }
 
+/// `--readFilesCommand` and the shell that runs it (`--sysShell`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadFilesCommand {
+    /// The command line, its values joined with three spaces as STAR joins them.
+    pub command: String,
+    /// `--sysShell`; `-` means `/bin/sh` (`sh` from `PATH` on Windows).
+    pub shell: String,
+}
+
 /// FASTQ reader that handles decompression and base encoding
 pub struct FastqReader {
     inner: fastq::io::Reader<Box<dyn BufRead + Send>>,
@@ -169,7 +178,7 @@ pub struct FastqReader {
     name_separators: Vec<u8>,
     /// Files still to read after the current one (several files per mate).
     pending: std::collections::VecDeque<PathBuf>,
-    decompress_cmd: Option<String>,
+    decompress_cmd: Option<ReadFilesCommand>,
     /// Index of the file `inner` is reading.
     file_index: u32,
     /// Path of the file `inner` is reading, for error messages.
@@ -179,7 +188,10 @@ pub struct FastqReader {
 impl FastqReader {
     /// Open a list of FASTQ files read one after another (STAR's comma-separated
     /// `--readFilesIn` list for one mate), each through `decompress_cmd` if given.
-    pub fn open_files(paths: &[PathBuf], decompress_cmd: Option<&str>) -> Result<Self, Error> {
+    pub fn open_files(
+        paths: &[PathBuf],
+        decompress_cmd: Option<&ReadFilesCommand>,
+    ) -> Result<Self, Error> {
         let (first, rest) = paths.split_first().ok_or_else(|| {
             Error::from(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -199,7 +211,7 @@ impl FastqReader {
     ///
     /// # Returns
     /// A FastqReader that iterates over encoded reads
-    pub fn open(path: &Path, decompress_cmd: Option<&str>) -> Result<Self, Error> {
+    pub fn open(path: &Path, decompress_cmd: Option<&ReadFilesCommand>) -> Result<Self, Error> {
         let reader: Box<dyn BufRead + Send> = if let Some(cmd) = decompress_cmd {
             // Use external decompression command
             Self::open_with_command(path, cmd)?
@@ -221,7 +233,7 @@ impl FastqReader {
             qual_shift: 0,
             name_separators: vec![b'/'],
             pending: std::collections::VecDeque::new(),
-            decompress_cmd: decompress_cmd.map(str::to_owned),
+            decompress_cmd: decompress_cmd.cloned(),
             file_index: 0,
             path: path.to_path_buf(),
         })
@@ -249,9 +261,18 @@ impl FastqReader {
     /// Open FASTQ file through `--readFilesCommand`, run by the shell with the
     /// file name after it, as the script `Parameters_openReadsFiles.cpp` writes.
     /// That script has the name inside double quotes, so a `$` in it would expand;
-    /// here it stays literal, whatever the name holds (`DIVERGENCE.md` 4.7).
-    fn open_with_command(path: &Path, cmd: &str) -> Result<Box<dyn BufRead + Send>, Error> {
-        let shell = if cfg!(windows) { "sh" } else { "/bin/sh" };
+    /// here it stays literal, whatever the name holds (`DIVERGENCE.md` 4.7). The
+    /// script starts with `#!` and `--sysShell` when one is given (`:45-47`).
+    fn open_with_command(
+        path: &Path,
+        read_command: &ReadFilesCommand,
+    ) -> Result<Box<dyn BufRead + Send>, Error> {
+        let cmd = read_command.command.as_str();
+        let shell = match read_command.shell.as_str() {
+            "-" if cfg!(windows) => "sh",
+            "-" => "/bin/sh",
+            shell => shell,
+        };
         let mut child = Command::new(shell)
             .arg("-c")
             .arg(format!("{cmd}   \"$RUSTAR_READ_FILE\""))
@@ -290,7 +311,7 @@ impl FastqReader {
             let Some(next) = self.pending.pop_front() else {
                 return Ok(None);
             };
-            let next_reader = Self::open(&next, self.decompress_cmd.as_deref())?;
+            let next_reader = Self::open(&next, self.decompress_cmd.as_ref())?;
             self.inner = next_reader.inner;
             self.path = next_reader.path;
             self.file_index += 1;
@@ -502,7 +523,11 @@ impl PairedFastqReader {
     ///
     /// # Returns
     /// A PairedFastqReader that iterates over paired reads with name validation
-    pub fn open(path1: &Path, path2: &Path, decompress_cmd: Option<&str>) -> Result<Self, Error> {
+    pub fn open(
+        path1: &Path,
+        path2: &Path,
+        decompress_cmd: Option<&ReadFilesCommand>,
+    ) -> Result<Self, Error> {
         let reader1 = FastqReader::open(path1, decompress_cmd)?;
         let reader2 = FastqReader::open(path2, decompress_cmd)?;
 
@@ -513,7 +538,7 @@ impl PairedFastqReader {
     pub fn open_files(
         paths1: &[PathBuf],
         paths2: &[PathBuf],
-        decompress_cmd: Option<&str>,
+        decompress_cmd: Option<&ReadFilesCommand>,
     ) -> Result<Self, Error> {
         Ok(Self {
             reader1: FastqReader::open_files(paths1, decompress_cmd)?,
@@ -743,6 +768,36 @@ mod tests {
     use super::*;
     use std::io::Write;
     use tempfile::NamedTempFile;
+
+    /// `--sysShell` runs the command: here a shell that leaves a mark and then
+    /// hands over to `/bin/sh`.
+    #[cfg(unix)]
+    #[test]
+    fn read_files_command_runs_in_the_sys_shell() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mark = dir.path().join("mark");
+        let shell = dir.path().join("shell");
+        std::fs::write(
+            &shell,
+            format!(
+                "#!/bin/sh\ntouch '{}'\nexec /bin/sh \"$@\"\n",
+                mark.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let reads = dir.path().join("r.fq");
+        std::fs::write(&reads, "@r1\nACGT\n+\nIIII\n").unwrap();
+
+        let command = ReadFilesCommand {
+            command: "cat".to_string(),
+            shell: shell.to_string_lossy().into_owned(),
+        };
+        let mut reader = FastqReader::open(&reads, Some(&command)).unwrap();
+        assert_eq!(reader.next_encoded().unwrap().unwrap().name, "r1");
+        assert!(mark.exists(), "the command did not run in --sysShell");
+    }
 
     #[test]
     fn test_encode_base() {
