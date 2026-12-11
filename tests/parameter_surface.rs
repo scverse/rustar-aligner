@@ -83,12 +83,8 @@ const ACCEPTED_BUT_INERT: &[(&str, &str)] = &[
 /// Adding a name here must always be a deliberate act. Removing one is what
 /// progress looks like.
 const NOT_YET_ACCEPTED: &[&str] = &[
-    // STAR meta-parameters, none of them accepted here. clap rejects them, so
-    // a user who passes one is told rather than quietly ignored, which is the
-    // behaviour these three need most: silently dropping `--parametersFiles`
-    // would discard every parameter in that file.
-    "parametersFiles",
-    "sysShell",
+    // STAR's genome version check, which this CLI does not take. clap rejects
+    // it, so a user who passes it is told rather than quietly ignored.
     "versionGenome",
     // Aligner core (annotated-junction stitching, alignEndsType, in-recursion
     // length penalty).

@@ -600,7 +600,7 @@ impl SoloReadReader {
         cdna_path: &[PathBuf],
         barcode_path: &[PathBuf],
         layout: SoloBarcodeLayout,
-        decompress_cmd: Option<&str>,
+        decompress_cmd: Option<&crate::io::fastq::ReadFilesCommand>,
         keep_barcode_read: bool,
         barcode_len: BarcodeReadLength,
     ) -> Result<Self, Error> {
@@ -686,7 +686,7 @@ pub fn open_reader(params: &Parameters) -> Result<SoloReadReader, Error> {
         cdna,
         barcode,
         layout,
-        params.read_files_command.as_deref(),
+        params.read_command().as_ref(),
         params.solo_keeps_barcode_read(),
         BarcodeReadLength::from_params(params),
     )
@@ -725,7 +725,7 @@ impl SoloPairedReader {
         mate2_path: &[PathBuf],
         barcode_path: Option<&[PathBuf]>,
         layout: SoloBarcodeLayout,
-        decompress_cmd: Option<&str>,
+        decompress_cmd: Option<&crate::io::fastq::ReadFilesCommand>,
         keep_barcode_read: bool,
         barcode_len: BarcodeReadLength,
     ) -> Result<Self, Error> {
@@ -817,7 +817,7 @@ pub fn open_paired_reader(params: &Parameters) -> Result<SoloPairedReader, Error
         mate2,
         params.barcode_read_file(),
         layout,
-        params.read_files_command.as_deref(),
+        params.read_command().as_ref(),
         params.solo_keeps_barcode_read(),
         BarcodeReadLength::from_params(params),
     )

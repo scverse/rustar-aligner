@@ -207,6 +207,15 @@ Sections commonly used: Features, Bug fixes, Other changes.
 
 ### Features
 
+- `--parametersFiles` and `--sysShell` are accepted, as in STAR 2.7.11b.
+  Parameter files are read before the command line, which overrides them,
+  with STAR's rules for comments, quoted values and errors
+  (`Parameters.cpp:418-439`, `Parameters::scanOneLine`). `--sysShell` names
+  the shell that runs `--readFilesCommand`. Words after a parameter beyond
+  the values it takes are ignored with a warning, in a file as on the command
+  line; STAR ignores them without one (`ParameterInfo.h:24-29, 70-72`). They
+  were an error before.
+
 - `--outFilterMismatchNoverReadLmax` is accepted (default 1.0), as in STAR
   2.7.11b. It caps the mismatches of a read at this fraction of its length
   (both mates, after clipping), together with `--outFilterMismatchNmax`, in
