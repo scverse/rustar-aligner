@@ -657,7 +657,8 @@ fn run_smartseq(
             counts.add(ci, g);
         }
     };
-    let cmd = params.read_files_command.as_deref();
+    let cmd = params.read_command();
+    let cmd = cmd.as_ref();
 
     for (ci, cell) in cells.iter().enumerate() {
         match &cell.read2 {
@@ -2504,8 +2505,8 @@ fn align_reads_single_end<W: AlignmentWriter + ?Sized>(
     let read_files = params.mate_files(0);
     info!("Reading single-end from {}", join_paths(read_files));
 
-    let mut reader = FastqReader::open_files(read_files, params.read_files_command.as_deref())?
-        .with_params(params);
+    let mut reader =
+        FastqReader::open_files(read_files, params.read_command().as_ref())?.with_params(params);
 
     let chimeric_writer = open_chimeric_writer(params)?;
 
@@ -3571,7 +3572,7 @@ fn align_reads_paired_end<W: AlignmentWriter + ?Sized>(
     let mut reader = PairedFastqReader::open_files(
         params.mate_files(0),
         params.mate_files(1),
-        params.read_files_command.as_deref(),
+        params.read_command().as_ref(),
     )?
     .with_params(params);
 
