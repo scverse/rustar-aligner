@@ -134,6 +134,8 @@ Sections commonly used: Features, Bug fixes, Other changes.
   splice-junction database uses `FxHashMap`. The PR (#346) has the
   measurements.
 - MSRV raised from Rust 1.89 to 1.91.
+- `test/bench_ab.sh` stops with the failing binary's exit status. A failed
+  run after warm-up could previously count towards the median (#390).
 - `test/parity_suite.sh` runs on macOS. It called GNU `time -f`, compared a
   padded `wc -l` count, and passed `zcat`, which on macOS reads only `.Z`
   files: both tools read 0 reads, exited 0, and every comparison came out

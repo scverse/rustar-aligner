@@ -94,10 +94,11 @@ cpu_idle() { # percent idle, sampled over one second
   }'
 }
 
-# Returns "<seconds> <idle_before> <idle_after>".
+# Call run directly so set -e sees failures. With read <<<"$(run a)",
+# the status is that of read, even when the binary failed.
 run() { # $1 = side directory
   local dir="$WORK/$1"
-  local before after t0 t1
+  local before after t0 t1 status
   before=$(cpu_idle)
   rm -rf "$dir/out"
   mkdir -p "$dir/out"
@@ -105,14 +106,22 @@ run() { # $1 = side directory
   # shellcheck disable=SC2086 # MODE and EXTRA are deliberately word-split
   (cd "$dir" && ./rustar-aligner --genomeDir "$GENOME_DIR" --readFilesIn "$READS" \
      --runThreadN "$THREADS" --outSAMtype $MODE $EXTRA \
-     --outFileNamePrefix ./out/ >/dev/null 2>&1)
+     --outFileNamePrefix ./out/ >/dev/null 2>&1) || {
+    status=$?
+    echo "benchmark side $1 failed (exit $status)" >&2
+    return "$status"
+  }
   t1=$(python3 -c "import time; print(f'{time.time()-$t0:.2f}')")
   after=$(cpu_idle)
-  echo "$t1 $before $after"
+  if [ "$1" = a ]; then
+    ta=$t1 ia1=$before ia2=$after
+  else
+    tb=$t1 ib1=$before ib2=$after
+  fi
 }
 
 echo "mode='$MODE' threads=$THREADS rounds=$ROUNDS min_idle=${MIN_IDLE}%" >&2
-run a >/dev/null   # discarded: warms the page cache for the reads and the index
+run a   # discarded: warms the page cache for the reads and the index
 
 kept_a=()
 kept_b=()
@@ -122,11 +131,11 @@ for i in $(seq 1 "$ROUNDS"); do
   # Flip the order on even rounds so a machine that drifts in one direction
   # cannot favour whichever side runs first.
   if (( i % 2 )); then
-    read -r ta ia1 ia2 <<<"$(run a)"
-    read -r tb ib1 ib2 <<<"$(run b)"
+    run a
+    run b
   else
-    read -r tb ib1 ib2 <<<"$(run b)"
-    read -r ta ia1 ia2 <<<"$(run a)"
+    run b
+    run a
   fi
 
   worst=$(printf '%s\n%s\n%s\n%s\n' "$ia1" "$ia2" "$ib1" "$ib2" | sort -n | head -1)
