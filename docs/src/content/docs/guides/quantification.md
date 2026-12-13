@@ -9,7 +9,7 @@ rustar-aligner can produce two flavours of quantification output during alignmen
 
 Produces a `<prefix>ReadsPerGene.out.tab` file with one row per gene and four columns: gene ID, then read counts for unstranded, forward-stranded, and reverse-stranded protocols. Output is identical to STAR's, so any downstream tool that already consumes STAR `ReadsPerGene.out.tab` works unchanged (e.g. `DESeq2`, `edgeR`, `MultiQC`).
 
-```bash
+```bash {6} placeholder="/path/to/genome_index"
 rustar-aligner \
   --genomeDir /path/to/genome_index \
   --readFilesIn reads_1.fq.gz reads_2.fq.gz \
@@ -46,7 +46,7 @@ If you don't know your library's strandedness, all three columns help — you ca
 
 Produces a `<prefix>Aligned.toTranscriptome.out.bam` file with reads mapped to *transcriptome* coordinates (one record per matching transcript) instead of genome coordinates. This is the format consumed by [RSEM](https://github.com/deweylab/RSEM) and similar transcript-level quantifiers.
 
-```bash
+```bash {6} placeholder="/path/to/genome_index"
 rustar-aligner \
   --genomeDir /path/to/genome_index \
   --readFilesIn reads_1.fq.gz reads_2.fq.gz \

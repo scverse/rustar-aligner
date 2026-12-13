@@ -13,7 +13,7 @@ Two-pass alignment improves recovery of reads spanning novel splice junctions â€
 
 ## Basic command
 
-```bash
+```bash {5} placeholder="/path/to/genome_index"
 rustar-aligner \
   --genomeDir /path/to/genome_index \
   --readFilesIn reads_1.fq.gz reads_2.fq.gz \
@@ -29,7 +29,7 @@ Both passes read the input from the start, so the reads must be regular files. A
 
 You can use two-pass mode together with `--sjdbGTFfile`. The GTF's junctions are inserted before pass 1; the pass-1 junctions are then added to them. When the same junction comes from both, the genome's and the GTF's version is kept, as STAR does.
 
-```bash
+```bash {5} placeholder="/path/to/genome_index"
 rustar-aligner \
   --genomeDir /path/to/genome_index \
   --readFilesIn reads_1.fq.gz reads_2.fq.gz \

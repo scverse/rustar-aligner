@@ -1,0 +1,20 @@
+---
+import Default from '@astrojs/starlight/components/Head.astro';
+import { getCollection } from 'astro:content';
+
+const ids = new Set((await getCollection('docs')).map((entry) => entry.id));
+// The home page's route id is '', its collection id 'index'.
+const id = Astro.locals.starlightRoute.entry.id || 'index';
+const isDoc = ids.has(id);
+const base = import.meta.env.BASE_URL.replace(/\/?$/, '/');
+const image = new URL(`${base}og/${isDoc ? id : 'index'}.png`, Astro.site);
+// Must match the paths starlight-page-actions writes its raw Markdown copies to.
+const markdown = isDoc && new URL(`${base}${id}.md`, Astro.site);
+---
+
+<Default><slot /></Default>
+<meta property="og:image" content={image} />
+<meta property="og:image:width" content="1200" />
+<meta property="og:image:height" content="630" />
+<meta name="twitter:image" content={image} />
+{markdown && <link rel="alternate" type="text/markdown" href={markdown} />}

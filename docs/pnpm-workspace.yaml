@@ -1,4 +1,5 @@
 allowBuilds:
+  esbuild: true
   sharp: true
 overrides:
   css-what: ^8.1.0

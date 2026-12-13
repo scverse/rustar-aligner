@@ -1,0 +1,21 @@
+---
+import Default from '@astrojs/starlight/components/Footer.astro';
+
+const base = import.meta.env.BASE_URL.replace(/\/?$/, '/');
+---
+
+<Default><slot /></Default>
+<p class="rustar-llms">
+  These docs as Markdown for LLMs and agents: <a href={`${base}llms.txt`}>llms.txt</a>
+</p>
+
+<style>
+  .rustar-llms {
+    margin-top: 1.5rem;
+    font-size: var(--sl-text-xs);
+    color: var(--sl-color-gray-3);
+  }
+  .rustar-llms a {
+    color: var(--sl-color-text-accent);
+  }
+</style>

@@ -7,7 +7,7 @@ Single-end (SE) alignment maps each read in a single FASTQ file independently â€
 
 ## Basic command
 
-```bash
+```bash placeholder="/path/to/genome_index"
 rustar-aligner \
   --genomeDir /path/to/genome_index \
   --readFilesIn reads.fq \
@@ -27,7 +27,7 @@ For stranded RNA-seq libraries, add the strand field to the output so that downs
 
 Use `--readFilesCommand zcat` to pipe through decompression:
 
-```bash
+```bash {4} placeholder="/path/to/genome_index"
 rustar-aligner \
   --genomeDir /path/to/genome_index \
   --readFilesIn reads.fq.gz \

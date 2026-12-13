@@ -9,7 +9,7 @@ Paired-end (PE) alignment maps both mates of a fragment together, using the expe
 
 Pass both FASTQ files to `--readFilesIn`. **Mate 1 first, mate 2 second** — order matters.
 
-```bash
+```bash {3} placeholder="/path/to/genome_index"
 rustar-aligner \
   --genomeDir /path/to/genome_index \
   --readFilesIn reads_1.fq reads_2.fq \
@@ -19,7 +19,7 @@ rustar-aligner \
 
 ## Gzipped input
 
-```bash
+```bash {4} placeholder="/path/to/genome_index"
 rustar-aligner \
   --genomeDir /path/to/genome_index \
   --readFilesIn reads_1.fq.gz reads_2.fq.gz \
