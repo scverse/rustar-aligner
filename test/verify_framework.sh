@@ -92,12 +92,13 @@ fi
 # Check STAR
 echo ""
 echo "Checking STAR installation..."
-if STAR_BIN=$(which STAR 2>/dev/null); then
-    pass "STAR found at: $STAR_BIN"
-    star_version=$(STAR --version 2>&1 | head -1 || echo "unknown")
+star_path=$(type -P -- "${STAR_BIN:-STAR}" || true)
+if check test -x "$star_path"; then
+    pass "STAR found at: $star_path"
+    star_version=$("$star_path" --version 2>&1 | head -1 || echo "unknown")
     echo "  Version: $star_version"
 else
-    fail "STAR NOT found in PATH"
+    fail "STAR executable NOT found: ${STAR_BIN:-STAR}"
     warn "Install STAR or set STAR_BIN environment variable"
 fi
 
@@ -161,7 +162,7 @@ fi
 echo ""
 echo "Checking directory structure..."
 
-if check test -d "$SCRIPT_DIR/golden"; then
+if test -d "$SCRIPT_DIR/golden"; then
     pass "Golden output directory exists"
 else
     warn "Golden output directory NOT found (will be created on first save)"
