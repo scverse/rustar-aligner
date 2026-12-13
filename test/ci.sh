@@ -62,9 +62,9 @@ log "Fast integration tests passed"
 # Golden Output Comparison (if golden outputs exist)
 # ==============================================================================
 
-GOLDEN_DIR="$SCRIPT_DIR/golden/yeast_100"
+GOLDEN_STATS="$SCRIPT_DIR/golden/yeast_100/stats.json"
 
-if [[ -d "$GOLDEN_DIR" ]]; then
+if [[ -f "$GOLDEN_STATS" ]]; then
     log "Comparing against golden outputs..."
 
     # Find most recent test result
@@ -76,19 +76,19 @@ if [[ -d "$GOLDEN_DIR" ]]; then
     fi
 
     # Compare statistics
-    if [[ -f "$GOLDEN_DIR/stats.json" ]]; then
-        if ! python3 "$SCRIPT_DIR/compare_golden.py" \
-            --golden "$GOLDEN_DIR/stats.json" \
-            --current "$LATEST_RESULT/rustar-aligner" \
-            --tolerance 0.01; then
-            error "Regression detected: statistics differ from golden output"
-            exit 1
-        fi
+    if ! python3 "$SCRIPT_DIR/compare_golden.py" \
+        --golden "$GOLDEN_STATS" \
+        --current "$LATEST_RESULT/rustar-aligner" \
+        --tolerance 0.01; then
+        error "Regression detected: statistics differ from golden output"
+        exit 1
     fi
 
+    GOLDEN_STATUS=OK
     log "Golden output comparison passed"
 else
-    log "No golden outputs found, skipping comparison"
+    GOLDEN_STATUS=SKIPPED
+    log "No golden stats.json found, skipping comparison"
 fi
 
 # ==============================================================================
@@ -101,6 +101,6 @@ log "=========================================="
 log "Build:           OK"
 log "Unit tests:      OK"
 log "Integration:     OK"
-log "Golden compare:  OK"
+log "Golden compare:  $GOLDEN_STATUS"
 
 exit 0
