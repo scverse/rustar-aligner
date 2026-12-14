@@ -211,3 +211,46 @@ fn report_coverage() {
     );
     assert!(covered > 0);
 }
+
+#[test]
+fn per_mate_clip_options_take_one_value_per_mate() {
+    // STAR's paired-end spelling gives each of these one value per mate
+    // (`parametersDefault`, `ParametersClip_initialize.cpp:56-79`); one value
+    // applies to both mates. A pipeline that passes STAR's options unchanged
+    // must not fail at startup.
+    for (name, v1, v2) in [
+        ("clip3pNbases", "2", "3"),
+        ("clip5pNbases", "2", "3"),
+        ("clip3pAdapterSeq", "AGATCGGAAGAGC", "-"),
+        ("clip3pAdapterMMp", "0.1", "0.2"),
+        ("clip3pAfterAdapterNbases", "1", "2"),
+    ] {
+        let flag = format!("--{name}");
+        for values in [&[v1][..], &[v1, v2][..]] {
+            let mut args = vec!["rustar-aligner", "--readFilesIn", "r1.fq", "r2.fq", &flag];
+            args.extend_from_slice(values);
+            assert!(
+                rustar_aligner::params::Parameters::try_parse_from(&args).is_ok(),
+                "{flag} {values:?} is refused: {:?}",
+                rustar_aligner::params::Parameters::try_parse_from(&args).err()
+            );
+        }
+    }
+    let p = rustar_aligner::params::Parameters::try_parse_from([
+        "rustar-aligner",
+        "--readFilesIn",
+        "r1.fq",
+        "r2.fq",
+        "--clip3pAdapterSeq",
+        "AAAA",
+        "-",
+        "--clip3pAdapterMMp",
+        "0.2",
+    ])
+    .unwrap();
+    assert_eq!((p.clip3p_adapter(0), p.clip3p_adapter(1)), ("AAAA", "-"));
+    assert_eq!(
+        (p.clip3p_adapter_mmp(0), p.clip3p_adapter_mmp(1)),
+        (0.2, 0.2)
+    );
+}

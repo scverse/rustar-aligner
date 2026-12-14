@@ -601,17 +601,20 @@ pub struct Parameters {
     #[arg(long = "clipAdapterType", default_value = "Hamming")]
     pub clip_adapter_type: String,
 
-    /// 3' adapter sequence to clip (Hamming scan), `-` = none
-    #[arg(long = "clip3pAdapterSeq", default_value = "-")]
-    pub clip3p_adapter_seq: String,
+    /// 3' adapter sequence to clip (Hamming scan), `-` = none. One value
+    /// applies to both mates; two values are per-mate (mate 1, then mate 2).
+    #[arg(long = "clip3pAdapterSeq", num_args = 1..=2, default_values_t = vec![String::from("-")])]
+    pub clip3p_adapter_seq: Vec<String>,
 
-    /// Max mismatch proportion for the 3' adapter clip
-    #[arg(long = "clip3pAdapterMMp", default_value_t = 0.1)]
-    pub clip3p_adapter_mmp: f64,
+    /// Max mismatch proportion for the 3' adapter clip, one or two values as
+    /// for `--clip3pAdapterSeq`
+    #[arg(long = "clip3pAdapterMMp", num_args = 1..=2, default_values_t = vec![0.1])]
+    pub clip3p_adapter_mmp: Vec<f64>,
 
-    /// Extra bases to clip from the 3' end after the adapter
-    #[arg(long = "clip3pAfterAdapterNbases", default_value_t = 0)]
-    pub clip3p_after_adapter_nbases: u32,
+    /// Extra bases to clip from the 3' end after the adapter, one or two
+    /// values as for `--clip3pAdapterSeq`
+    #[arg(long = "clip3pAfterAdapterNbases", num_args = 1..=2, default_values_t = vec![0u32])]
+    pub clip3p_after_adapter_nbases: Vec<u32>,
 
     /// Extra bases to clip from the 5' end after `clip5pNbases`
     #[arg(long = "clip5pAfterAdapterNbases", default_value_t = 0)]
@@ -1495,6 +1498,12 @@ pub struct Parameters {
     pub read_files_names: Vec<Vec<PathBuf>>,
 }
 
+/// The value of a per-mate option for `mate` (0 or 1): a single value applies
+/// to both mates.
+fn per_mate<T>(v: &[T], mate: usize) -> &T {
+    &v[mate.min(v.len() - 1)]
+}
+
 /// Join the values of `--readFilesCommand` into one argument for clap, as
 /// `Parameters_readFilesInit.cpp` joins them with three spaces. As in STAR
 /// (`Parameters::inputParameters`), only a word starting with `--` ends the
@@ -2162,7 +2171,7 @@ impl Parameters {
             ));
         }
         if params.clip_adapter_type == "CellRanger4" {
-            if params.clip3p_adapter_seq != "-" {
+            if params.clip3p_adapter_seq.iter().any(|a| a != "-") {
                 return Err(command.error(
                     ErrorKind::ArgumentConflict,
                     "EXITING because of fatal PARAMETER error: --clipAdapterType CellRanger4 uses \
@@ -2937,15 +2946,28 @@ impl Parameters {
     /// Bases to clip from the 5' end of `mate` (0 or 1). A single configured
     /// value applies to both mates.
     pub fn clip5p(&self, mate: usize) -> usize {
-        let v = &self.clip5p_nbases;
-        v[mate.min(v.len().saturating_sub(1))] as usize
+        *per_mate(&self.clip5p_nbases, mate) as usize
     }
 
     /// Bases to clip from the 3' end of `mate` (0 or 1). A single configured
     /// value applies to both mates.
     pub fn clip3p(&self, mate: usize) -> usize {
-        let v = &self.clip3p_nbases;
-        v[mate.min(v.len().saturating_sub(1))] as usize
+        *per_mate(&self.clip3p_nbases, mate) as usize
+    }
+
+    /// `--clip3pAdapterSeq` of `mate` (0 or 1); one value applies to both mates.
+    pub fn clip3p_adapter(&self, mate: usize) -> &str {
+        per_mate(&self.clip3p_adapter_seq, mate)
+    }
+
+    /// `--clip3pAdapterMMp` of `mate` (0 or 1); one value applies to both mates.
+    pub fn clip3p_adapter_mmp(&self, mate: usize) -> f64 {
+        *per_mate(&self.clip3p_adapter_mmp, mate)
+    }
+
+    /// `--clip3pAfterAdapterNbases` of `mate` (0 or 1); one value applies to both mates.
+    pub fn clip3p_after_adapter(&self, mate: usize) -> usize {
+        *per_mate(&self.clip3p_after_adapter_nbases, mate) as usize
     }
 
     /// Returns true if `--outWigType bedGraph` was requested.
