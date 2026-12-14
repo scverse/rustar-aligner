@@ -6,7 +6,9 @@
 #     test/parity_suite.sh fetch|index|run|compare|all
 #
 # Needs curl, seqtk, samtools and python3; runs on Linux and macOS. On macOS, Homebrew's STAR
-# stops on geneInfo.tab with --quantMode or --soloType, so use a STAR built for Linux there.
+# stops on geneInfo.tab with --quantMode or --soloType, so use a STAR built for Linux there:
+# 2.7.11b never initialises pGe.transform.outQuant (ParametersGenome.cpp:27), which the Linux
+# static binary happens to read as 0.
 # THREADS (default 8) sets --runThreadN. Files already
 # in $DATA are reused, so a slow download (the two ERR12389696 files are 1.6 GB each) can be
 # replaced by copies checked against ENA's MD5s.
@@ -18,6 +20,8 @@
 #   fusion  nf-core/test-datasets 40 kb chr22 slice + test_starfusion_rnaseq reads
 #   solo    nf-core/test-datasets scrnaseq: mouse chr19 (GRCm38.p6, GENCODE vM19),
 #           10x v2 sample S10, 50k-barcode whitelist
+#   worm    Ensembl WBcel235 release 110 + the first 500,000 pairs of SRR7155097 (2x150), the
+#           held-out set of github.com/nicodeveaux/rustar-parity-evidence, with its option sets
 set -euo pipefail
 
 : "${DATA:?set DATA}" "${STAR:?set STAR to a STAR 2.7.11b binary}"
@@ -44,7 +48,7 @@ head_fq() { { curl -fsSL "$1" | gunzip | head -n "$2" || true; } | gzip; }
 subsample() { seqtk sample -s100 "$1" "$2" | gzip; }
 
 fetch() {
-  mkdir -p "$DATA"/{reference,reads} "$P"/{chr21,fusion,solo}
+  mkdir -p "$DATA"/{reference,reads} "$P"/{chr21,fusion,solo,worm}
   local e=https://ftp.ensembl.org/pub/release-110 y=Saccharomyces_cerevisiae.R64-1-1
   make "$DATA/reference/$y.dna.toplevel.fa" gz "$e/fasta/saccharomyces_cerevisiae/dna/$y.dna.toplevel.fa.gz"
   make "$DATA/reference/$y.110.gtf" gz "$e/gtf/saccharomyces_cerevisiae/$y.110.gtf.gz"
@@ -72,6 +76,17 @@ fetch() {
   get "$NFC/$SCRNASEQ/reference/gencode.vM19.annotation.chr19.gtf" "$P/solo/genes.gtf"
   get "$NFC/$SCRNASEQ/reference/10xv2_whitelist_sub50K.txt" "$P/solo/whitelist.txt"
   for r in R1 R2; do get "$NFC/$SCRNASEQ/testdata/S10_L001_${r}_001.fastq.gz" "$P/solo/S10_L001_${r}_001.fastq.gz"; done
+  local w=Caenorhabditis_elegans.WBcel235
+  make "$P/worm/genome.fa" gz "$e/fasta/caenorhabditis_elegans/dna/$w.dna.toplevel.fa.gz"
+  make "$P/worm/genes.gtf" gz "$e/gtf/caenorhabditis_elegans/$w.110.gtf.gz"
+  for m in 1 2; do  # the first 500k pairs (2M lines)
+    local h=$P/worm/SRR7155097_500k_$m.fastq.gz
+    if [ ! -s "$h" ]; then
+      head_fq "https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR715/007/SRR7155097/SRR7155097_$m.fastq.gz" 2000000 > "$h.part"
+      [ "$(gunzip -c "$h.part" | wc -l | tr -d " ")" = 2000000 ] && mv "$h.part" "$h" \
+        || { echo "SRR7155097_$m: download incomplete" >&2; exit 1; }
+    fi
+  done
 }
 
 TOOLS=(star rustar)
@@ -105,6 +120,7 @@ indices() {
   index chr21 "$P/chr21/genome.fasta" "$P/chr21/genes.gtf" 74 11
   index chr22 "$P/fusion/genome.fasta" "$P/fusion/genes.gtf" 72 8
   index mm19 "$P/solo/genome.fa" "$P/solo/genes.gtf" 89 11
+  index worm "$P/worm/genome.fa" "$P/worm/genes.gtf" 100 12
 }
 
 align() {  # name genome args...
@@ -119,7 +135,8 @@ align() {  # name genome args...
 
 CONFIGS=(y10k_se y10k_pe y100k_se y100k_pe y100k_pe_quant y100k_pe_2pass y100k_pe_bysj
   y100k_pe_attr y100k_pe_sa2 y100k_se_chim y100k_pe_chim0 y100k_pe_chim10 c21_se c21_pe c21_pe_quant
-  c21_pe_chim0 c21_pe_chim10 fus_pe_chim0 fus_pe_chim10 solo_def solo_cr)
+  c21_pe_chim0 c21_pe_chim10 fus_pe_chim0 fus_pe_chim10 solo_def solo_cr
+  w_pe w_pe_filters w_pe_overlap w_pe_e2e w_pe_adapter)
 
 run() {
   local r=$DATA/reads/ERR12389696_sub h=$P/chr21/ERR188021_2M f=$P/fusion/test_starfusion_rnaseq
@@ -156,10 +173,22 @@ run() {
   align solo_cr mm19 "${solo[@]}" --outSAMtype None --soloCellFilter EmptyDrops_CR \
     --soloMultiMappers Uniform EM --soloUMIdedup 1MM_CR \
     --soloCBmatchWLtype 1MM_multi_Nbase_pseudocounts --soloUMIfiltering MultiGeneUMI_CR
+  # Held-out C. elegans set: 2x150 reads, long annotated introns, adapter read-through.
+  local w=$P/worm/SRR7155097_500k
+  local wpe=(--readFilesIn "${w}_1.fastq.gz" "${w}_2.fastq.gz")
+  align w_pe worm "${wpe[@]}"
+  align w_pe_filters worm "${wpe[@]}" --outFilterMismatchNoverLmax 0.04 \
+    --outFilterScoreMinOverLread 0.5 --outFilterMatchNminOverLread 0.5 --alignIntronMax 10000 \
+    --alignMatesGapMax 10000 --outSJfilterOverhangMin 30 12 12 12 \
+    --outFilterIntronMotifs RemoveNoncanonical --outSAMstrandField intronMotif
+  align w_pe_overlap worm "${wpe[@]}" --peOverlapNbasesMin 10
+  align w_pe_e2e worm "${wpe[@]}" --alignEndsType EndToEnd
+  align w_pe_adapter worm "${wpe[@]}" --clip3pAdapterSeq AGATCGGAAGAGC AGATCGGAAGAGC \
+    --clip3pAdapterMMp 0.1 0.1
 }
 
 compare() {
-  for g in yeast yeast_sa2 chr21 chr22 mm19; do
+  for g in yeast yeast_sa2 chr21 chr22 mm19 worm; do
     python3 "$HERE/parity_compare.py" index "$P/idx/star_$g" "$P/idx/rustar_$g" "$g"
   done
   for c in "${CONFIGS[@]}"; do
