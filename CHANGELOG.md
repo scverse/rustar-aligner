@@ -13,6 +13,12 @@ Sections commonly used: Features, Bug fixes, Other changes.
 
 ### Bug fixes
 
+- An annotated junction is no longer subject to `--alignIntronMax`. STAR stitches the two
+  halves of a junction-insert hit through the annotated junction before any gap test
+  (`stitchAlignToTranscript.cpp:18-34`), so a read across an annotated intron longer than
+  `--alignIntronMax` is spliced, with `N` in its CIGAR. It was soft-clipped here, or written
+  with a `D`. On *C. elegans* with `--alignIntronMax 10000`, 17 reads across a 13,622 bp
+  intron now match STAR, as do `SJ.out.tab` and `Log.final.out` (#395).
 - A pair with one aligned mate is no longer reported as one unique location. Single-mate
   alignments now compete with pairs for the score range, the primary and `NH`, and pass the
   same `mappedFilter` and `--outFilterMultimapNmax` checks: a mate in a 3-copy repeat gets

@@ -1472,10 +1472,28 @@ fn stitch_align_in_place(
         let del = (genome_gap - read_gap) as u32;
         let shared = read_gap as usize;
 
-        let is_splice = del >= scorer.align_intron_min && del <= scorer.align_intron_max;
+        // STAR's simple stitching (stitchAlignToTranscript.cpp:18-34): when A
+        // and B are the two adjacent halves of one Gsj hit, the junction is
+        // that annotated junction. It is not scanned for: on a junction whose
+        // boundary bases repeat, the scan can settle on an equally scored but
+        // unannotated position. STAR takes this branch before any gap test,
+        // so neither --alignIntronMax nor --alignIntronMin applies to it.
+        let sjdb_junction = match (last_exon.sj_a, wa.sj_a) {
+            (Some(a), Some(b))
+                if a == b
+                    && wa.read_pos == last_exon.read_end
+                    && last_exon.mate_id == wa.mate_id =>
+            {
+                index.prepared_junctions.get(b)
+            }
+            _ => None,
+        };
+        let is_splice = sjdb_junction.is_some()
+            || (del >= scorer.align_intron_min && del <= scorer.align_intron_max);
 
-        // STAR: Del > alignIntronMax → reject (return -1000003)
-        if del > scorer.align_intron_max && scorer.align_intron_max > 0 {
+        // STAR: Del > alignIntronMax → reject (return -1000003), on the general
+        // stitching path only (`stitchAlignToTranscript.cpp:100`).
+        if sjdb_junction.is_none() && del > scorer.align_intron_max && scorer.align_intron_max > 0 {
             return false;
         }
 
@@ -1489,22 +1507,6 @@ fn stitch_align_in_place(
         // donor_sa = exclusive end of exon A = STAR's gAend+1. jr_shift = STAR's jR.
         let donor_sa = last_exon.genome_end;
 
-        // STAR's simple stitching (stitchAlignToTranscript.cpp:18-34): when A
-        // and B are the two adjacent halves of one Gsj hit, the junction is
-        // that annotated junction. It is not scanned for: on a junction whose
-        // boundary bases repeat, the scan can settle on an equally scored but
-        // unannotated position.
-        let sjdb_junction = match (last_exon.sj_a, wa.sj_a) {
-            (Some(a), Some(b))
-                if a == b
-                    && is_splice
-                    && wa.read_pos == last_exon.read_end
-                    && last_exon.mate_id == wa.mate_id =>
-            {
-                index.prepared_junctions.get(b)
-            }
-            _ => None,
-        };
         let (jr_shift, motif, motif_score, mut jj_l, mut jj_r) = if let Some(pj) = sjdb_junction {
             let prev_len = last_exon.read_end - last_exon.read_start;
             if pj.motif == 0
@@ -2226,8 +2228,13 @@ pub(crate) fn finalize_transcript(
                     append_match(&mut final_cigar, shared);
                 }
                 let del = (genome_gap - read_gap.max(0)) as usize;
-                if del >= scorer.align_intron_min as usize
-                    && del <= scorer.align_intron_max as usize
+                // The two halves of one Gsj hit were stitched through their
+                // annotated junction, whatever its length (STAR's canonSJ is
+                // sjdbMotif there, `stitchAlignToTranscript.cpp:18-34`).
+                let annotated = read_gap == 0 && prev.sj_a.is_some() && prev.sj_a == exon.sj_a;
+                if annotated
+                    || (del >= scorer.align_intron_min as usize
+                        && del <= scorer.align_intron_max as usize)
                 {
                     final_cigar.push(Op::new(Kind::Skip, del));
                 } else {
@@ -3911,6 +3918,99 @@ mod tests {
         );
         assert_eq!(out.junction_annotated, vec![true]);
         assert_eq!(out.junction_shifts, vec![(1, 0)]);
+    }
+
+    /// Two halves of one Gsj hit stitch through their annotated junction even
+    /// when the intron is longer than --alignIntronMax: STAR's simple stitching
+    /// comes before the `Del>alignIntronMax` reject
+    /// (stitchAlignToTranscript.cpp:18-34 vs :100), and the CIGAR keeps `N`.
+    #[test]
+    fn annotated_junction_ignores_align_intron_max() {
+        use crate::junction::SpliceJunctionDb;
+        use crate::junction::sjdb_insert::PreparedJunction;
+
+        let enc = |s: &str| -> Vec<u8> {
+            s.bytes()
+                .map(|b| match b {
+                    b'A' => 0,
+                    b'C' => 1,
+                    b'G' => 2,
+                    _ => 3,
+                })
+                .collect()
+        };
+        let e1 = "ACGTTGCAAGTCCATGACTC";
+        let intron = format!("GT{}AG", "A".repeat(26));
+        let e2 = "TGACCTGAGTCAGGTACTAC";
+        let mut index = make_index_with_seq(&enc(&format!("{e1}{intron}{e2}")));
+        index.prepared_junctions = vec![PreparedJunction {
+            chr_idx: 0,
+            start_pos: 20,
+            end_pos: 49,
+            motif: 1,
+            shift_left: 0,
+            shift_right: 0,
+            strand: 1,
+            src_strand: 1,
+            priority: 20,
+        }];
+        index.junction_db = SpliceJunctionDb::from_raw_junctions(&[(0, 20, 49, 1)]);
+        let read_seq = enc(&format!("{e1}{e2}"));
+        let mut scorer = AlignmentScorer::from_params_minimal();
+        scorer.align_intron_max = 10;
+        let cluster = SeedCluster {
+            alignments: Vec::new(),
+            chr_idx: 0,
+            genome_start: 0,
+            genome_end: 70,
+            is_reverse: false,
+            anchor_idx: 0,
+            anchor_bin: 0,
+        };
+        let mut wt = WorkingTranscript::new();
+        wt.exons.push(ExonBlock {
+            read_start: 0,
+            read_end: 20,
+            genome_start: 0,
+            genome_end: 20,
+            mate_id: 2,
+            sj_a: Some(0),
+        });
+        wt.score = 20;
+        wt.read_start = 0;
+        wt.read_end = 20;
+        wt.genome_start = 0;
+        wt.genome_end = 20;
+        let wa = WindowAlignment {
+            seed_idx: 0,
+            read_pos: 20,
+            length: 20,
+            genome_pos: 50,
+            sa_pos: 50,
+            n_rep: 1,
+            is_anchor: false,
+            mate_id: 2,
+            sj_a: Some(0),
+        };
+        let mut jcache = crate::align::score::JunctionScanCache::new();
+        let out = stitch_align_to_transcript(
+            &wt,
+            &wa,
+            &read_seq,
+            &index,
+            &scorer,
+            &cluster,
+            Some(&index.junction_db),
+            0,
+            &mut jcache,
+            "",
+        )
+        .expect("annotated junction stitches past alignIntronMax");
+        assert_eq!(out.junction_annotated, vec![true]);
+        assert_eq!(
+            (out.exons[1].read_start, out.exons[1].genome_start),
+            (20, 50)
+        );
     }
 
     #[test]
