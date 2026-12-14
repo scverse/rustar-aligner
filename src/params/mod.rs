@@ -2957,7 +2957,7 @@ impl Parameters {
 
     /// `--clip3pAdapterSeq` of `mate` (0 or 1); one value applies to both mates.
     pub fn clip3p_adapter(&self, mate: usize) -> &str {
-        per_mate(&self.clip3p_adapter_seq, mate)
+        per_mate(&self.clip3p_adapter_seq, mate).as_str()
     }
 
     /// `--clip3pAdapterMMp` of `mate` (0 or 1); one value applies to both mates.
