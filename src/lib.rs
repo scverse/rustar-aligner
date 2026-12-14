@@ -3683,8 +3683,13 @@ fn align_reads_paired_end<W: AlignmentWriter + ?Sized>(
                         stats.record_read_bases(m1_seq.len() as u64 + m2_seq.len() as u64);
                     }
 
-                    // Skip if either mate is too short after clipping
-                    if m1_seq.is_empty() || m2_seq.is_empty() {
+                    // A mate clipped to nothing still goes to the aligner: STAR keeps
+                    // readLength=0 for it and maps the pair (ClipMate_clip.cpp:38,60,
+                    // ReadAlign_oneRead.cpp:36,47), so the other mate can map alone.
+                    // With both mates empty the read is the spacer alone: qualitySplit
+                    // finds no good region (SequenceFuns.cpp:411-441,
+                    // ReadAlign_mapOneRead.cpp:17), so nW=0 and the pair is "unmapped: other".
+                    if m1_seq.is_empty() && m2_seq.is_empty() {
                         stats.record_alignment(0, max_multimaps);
                         stats.record_unmapped_reason(crate::stats::UnmappedReason::Other);
                         if let Some(ref q) = quant {
