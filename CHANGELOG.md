@@ -19,6 +19,9 @@ Sections commonly used: Features, Bug fixes, Other changes.
   `NH:3 MAPQ:1` on all 3 copies. The unmapped mate's record is written only under
   `--outSAMunmapped Within`, after the read's alignments; `Within KeepPairs` writes one after
   each single-mate alignment. `NH` of a pair also counts alignments past `--outSAMmultNmax`.
+- A pair whose mate is clipped away entirely (for example by `--clip3pAdapterSeq`) is still
+  aligned, as in STAR: the other mate maps alone, with the mate unmapped, instead of the
+  whole pair counting as unmapped "other". Only a pair with both mates clipped away is skipped.
 - The four alignment residuals of DIVERGENCE.md §5 are fixed. On the parity
   suite's yeast (10k and 100k, SE and PE, chimeric, `--outSAMunmapped
   Within`), human chr21 (SE, PE) and fusion runs, alignments, `SJ.out.tab`
