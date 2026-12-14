@@ -19,6 +19,13 @@ Sections commonly used: Features, Bug fixes, Other changes.
   `--alignIntronMax` is spliced, with `N` in its CIGAR. It was soft-clipped here, or written
   with a `D`. On *C. elegans* with `--alignIntronMax 10000`, 17 reads across a 13,622 bp
   intron now match STAR, as do `SJ.out.tab` and `Log.final.out` (#395).
+- Under `--alignEndsType EndToEnd`, a pair whose end-to-end mate extensions add more
+  than `--outFilterMismatchNmax` mismatches is now "too many mismatches" in `Log.final.out`,
+  as in STAR, instead of "too short". STAR's simple stitch through an annotated junction
+  (`stitchAlignToTranscript.cpp:18-34`) does not check the mismatch count, so such a pair
+  stays `trBest` and fails `mappedFilter` on mismatches; rustar-aligner rejected the stitch
+  and reported a lower-scoring single-mate transcript instead. On C. elegans 500k PE 2x150 this moved 437 reads (STAR
+  535 / 9,496, rustar-aligner 98 / 9,933 before); alignments are unchanged.
 - A pair with one aligned mate is no longer reported as one unique location. Single-mate
   alignments now compete with pairs for the score range, the primary and `NH`, and pass the
   same `mappedFilter` and `--outFilterMultimapNmax` checks: a mate in a 3-copy repeat gets
