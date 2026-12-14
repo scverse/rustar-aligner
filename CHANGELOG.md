@@ -123,6 +123,13 @@ Sections commonly used: Features, Bug fixes, Other changes.
   code has no case). `Unmapped.out.mate*` has the read's letters too, for
   FASTQ and FASTA input. Reads in plain `ACGTN`, the usual case, take no
   extra work.
+- Two alignments of a read with the same score and span, such as a 1 bp
+  insertion placed at either end of a homopolymer (`2S122M1I25M` and
+  `2S123M1I24M`), come in STAR's order, so the same one is primary and `HI:i:1`.
+  Seeds that start at the same read position stay in the order they reached
+  the window, as in STAR's `assignAlignToWindow`; the stitcher re-sorted them
+  longer first, which changed the order its recursion found the two
+  alignments.
 
 ### Other changes
 
