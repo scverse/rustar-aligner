@@ -54,6 +54,15 @@ Sections commonly used: Features, Bug fixes, Other changes.
   value per mate, as STAR does; one value still applies to both mates, as for
   `--clip3pNbases`. STAR's paired-end spelling (`--clip3pAdapterSeq AGATCGGAAGAGC
   AGATCGGAAGAGC --clip3pAdapterMMp 0.1 0.1`) failed at startup with exit 2 (#398).
+- `--outWigType bedGraph`: the signal is built from the coordinate-sorted BAM's records in
+  their order, as STAR's `signalFromBAM` reads `Aligned.sortedByCoord.out.bam`, instead of
+  per read during alignment. Adding the same `1/NH` weights in another order can change a sum
+  in its last bit, and STAR starts a new bedGraph line on any change, so
+  `Signal.UniqueMultiple.*.out.bg` had a few runs where STAR writes two lines with the same
+  printed value (#407). Records the BAM leaves out (past `--outSAMmultNmax`) no longer add to
+  the signal, single-mate alignments of a pair now do, and the RPM counters are STAR's: `+1`
+  per record with `NH:1`, `+1/NH` per record with a larger `NH`. As in STAR, `--outWigType`
+  now requires `--outSAMtype BAM SortedByCoordinate`.
 - A pair with one aligned mate is no longer reported as one unique location. Single-mate
   alignments now compete with pairs for the score range, the primary and `NH`, and pass the
   same `mappedFilter` and `--outFilterMultimapNmax` checks: a mate in a 3-copy repeat gets
