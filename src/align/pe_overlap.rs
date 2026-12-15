@@ -132,6 +132,7 @@ fn reverse_complement(seq: &[u8]) -> Vec<u8> {
 fn score_mate_exons(
     exons: &[Exon],
     junctions: &[(SpliceMotif, bool)],
+    skips: &[(u64, u64)],
     mate_len: usize,
     native_read: &[u8],
     genome: &Genome,
@@ -159,7 +160,7 @@ fn score_mate_exons(
                 score += scorer.score_ins_open + scorer.score_ins_base * read_gap as i32;
                 n_gap += 1;
             } else if genome_gap > 0 {
-                if genome_gap as u32 >= scorer.align_intron_min {
+                if skips.contains(&(prev.genome_end, ex.genome_start)) {
                     cigar_ops.push(Op::new(Kind::Skip, genome_gap as usize));
                     let (motif, annotated) = junctions
                         .get(jidx)
@@ -251,6 +252,25 @@ pub fn convert_merged_transcript_to_pe(
     // kept exon of a mate is ever clipped, and clipping shifts read coordinates by a constant
     // without touching genome coordinates), so this classification carries over unchanged to the
     // post-split per-mate exon lists.
+    // The merged read's junctions are its CIGAR's `N`s: STAR copies `canonSJ` from the
+    // merged transcript (`ReadAlign_peOverlapMergeMap.cpp:190-195`) and `alignScore`
+    // scores each gap by it, so an annotated junction shorter than --alignIntronMin
+    // stays a junction. (genome start, genome end) of each.
+    let mut skips: Vec<(u64, u64)> = Vec::new();
+    let mut pos = merged.genome_start;
+    for op in &merged.cigar {
+        match op.kind() {
+            Kind::Skip => {
+                skips.push((pos, pos + op.len() as u64));
+                pos += op.len() as u64;
+            }
+            Kind::Match | Kind::SequenceMatch | Kind::SequenceMismatch | Kind::Deletion => {
+                pos += op.len() as u64;
+            }
+            _ => {}
+        }
+    }
+
     let n = merged.exons.len();
     let mut gap_info: Vec<Option<(SpliceMotif, bool, u8)>> =
         Vec::with_capacity(n.saturating_sub(1));
@@ -259,8 +279,7 @@ pub fn convert_merged_transcript_to_pe(
         let cur = &merged.exons[iex];
         let next = &merged.exons[iex + 1];
         let read_gap = next.read_start as i64 - cur.read_end as i64;
-        let genome_gap = next.genome_start as i64 - cur.genome_end as i64;
-        if read_gap == 0 && genome_gap >= scorer.align_intron_min as i64 {
+        if read_gap == 0 && skips.contains(&(cur.genome_end, next.genome_start)) {
             let entry = if orig_junction_idx < merged.junction_motifs.len() {
                 Some((
                     merged.junction_motifs[orig_junction_idx],
@@ -353,6 +372,7 @@ pub fn convert_merged_transcript_to_pe(
                 .iter()
                 .map(|&(m, a, _)| (m, a))
                 .collect::<Vec<_>>(),
+            &skips,
             mate_lens[i],
             &native_read,
             genome,
@@ -360,8 +380,11 @@ pub fn convert_merged_transcript_to_pe(
         );
         let genome_start = out_exons[i].iter().map(|e| e.genome_start).min().unwrap();
         let genome_end = out_exons[i].iter().map(|e| e.genome_end).max().unwrap();
+        // STAR copies nDel from the merged read and sets lDel to it
+        // (`ReadAlign_peOverlapMergeMap.cpp:255-258`); one mate carries them.
+        let n_annot_del = if i == 0 { merged.annot_del.0 } else { 0 };
         mates.push(Transcript {
-            annot_del: (0, 0),
+            annot_del: (n_annot_del, n_annot_del),
             output_rank: 0,
             chr_idx: merged.chr_idx,
             genome_start,
@@ -526,6 +549,87 @@ mod tests {
                 .sum::<usize>(),
             6
         );
+    }
+
+    /// A junction of the merged read stays one in the mates whatever its length:
+    /// STAR copies `canonSJ` from the merged transcript and `alignScore` scores by it
+    /// (`ReadAlign_peOverlapMergeMap.cpp:190-195`, `Transcript_alignScore.cpp`). For a
+    /// 15 bp annotated junction in the mates' overlap, STAR 2.7.11b
+    /// (`--peOverlapNbasesMin 10`) writes `80M15N20M` / `100M`-style mates, both
+    /// spliced where they cover it, and lists the junction in SJ.out.tab.
+    #[test]
+    fn convert_keeps_a_short_annotated_junction() {
+        let enc = |s: &str| -> Vec<u8> {
+            s.bytes()
+                .map(|b| match b {
+                    b'A' => 0,
+                    b'C' => 1,
+                    b'G' => 2,
+                    _ => 3,
+                })
+                .collect()
+        };
+        let (e1, intron, e2) = (
+            "ACGTTGCAAGTCCATGACTC",
+            "GTCCTCAACTCAGAG",
+            "TGACCTGAGTCAGGTACTAC",
+        );
+        let genome = tiny_genome(&enc(&format!("{e1}{intron}{e2}")));
+        let frag = enc(&format!("{e1}{e2}"));
+        let mate1_seq = frag[..30].to_vec();
+        let rc_mate2 = frag[10..].to_vec();
+        let mate2_seq = reverse_complement(&rc_mate2);
+        let merge = pe_merge_mates(&mate1_seq, &rc_mate2, 10, 0.01).expect("should merge");
+        assert_eq!(merge.merged, frag);
+
+        let exon = |r: usize, g: u64| Exon {
+            genome_start: g,
+            genome_end: g + 20,
+            read_start: r,
+            read_end: r + 20,
+            i_frag: 0,
+        };
+        let merged_tr = Transcript {
+            annot_del: (1, 15),
+            output_rank: 0,
+            chr_idx: 0,
+            genome_start: 0,
+            genome_end: 55,
+            is_reverse: false,
+            exons: vec![exon(0, 0), exon(20, 35)],
+            cigar: vec![
+                Op::new(Kind::Match, 20),
+                Op::new(Kind::Skip, 15),
+                Op::new(Kind::Match, 20),
+            ],
+            score: 42,
+            n_mismatch: 0,
+            n_gap: 1,
+            n_junction: 1,
+            junction_motifs: vec![SpliceMotif::GtAg],
+            junction_annotated: vec![true],
+            junction_strand: vec![1],
+        };
+        let scorer = AlignmentScorer::from_params_minimal();
+        let (m1, m2) = convert_merged_transcript_to_pe(
+            &merged_tr, &merge, &mate1_seq, &mate2_seq, &genome, &scorer,
+        )
+        .expect("should convert");
+        let cigar = |t: &Transcript| t.cigar_string();
+        assert_eq!(
+            (cigar(&m1), cigar(&m2)),
+            ("20M15N10M".into(), "10M15N20M".into())
+        );
+        assert_eq!(
+            (m1.junction_annotated, m2.junction_annotated),
+            (vec![true], vec![true])
+        );
+        // sjdbScore, not the deletion penalty (scoreGenomicLength is -1 here).
+        assert_eq!(
+            (m1.score, m2.score),
+            (30 + scorer.sjdb_score - 1, 30 + scorer.sjdb_score - 1)
+        );
+        assert_eq!((m1.annot_del, m2.annot_del), ((1, 1), (0, 0)));
     }
 
     /// Reverse-strand merged transcript: exercises the `m_sta = Lread - readLen - m_sta`
