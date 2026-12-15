@@ -45,6 +45,10 @@ TODO.md
 # amd64 Linux build dir for the benchmark container
 /target-amd64/
 
+# Python bytecode from the test scripts
+__pycache__/
+*.pyc
+
 # macOS Finder metadata
 .DS_Store
 THIRD_PARTY_LICENSES.md

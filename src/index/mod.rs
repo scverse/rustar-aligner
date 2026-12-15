@@ -334,7 +334,7 @@ impl GenomeIndex {
                 &genome,
                 n_genome_real,
                 params.sjdb_overhang,
-                true,
+                sjdb_insert::PastEnd::ReverseStrand,
             )?;
             log::info!(
                 "Built Gsj buffer: {} junctions × {} bytes = {} bytes",

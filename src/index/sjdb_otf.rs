@@ -239,7 +239,19 @@ pub fn insert_junctions(
         chr_length: genome.chr_length.clone(),
         chr_start: genome.chr_start.clone(),
     };
-    let gsj = sjdb_insert::build_gsj(&all, &real_genome, n_real, overhang, false)?;
+    // What STAR's `G` holds after the last chromosome at mapping: the junction
+    // flanks of the loaded index (`sjdbInsertJunctions.cpp:49` runs `sjdbPrepare`
+    // on it before they are replaced).
+    let after: Vec<u8> = (n_real as usize..old_n as usize)
+        .map(|i| old_view.base(i))
+        .collect();
+    let gsj = sjdb_insert::build_gsj(
+        &all,
+        &real_genome,
+        n_real,
+        overhang,
+        sjdb_insert::PastEnd::Bytes(&after),
+    )?;
     // STAR's working `Gsj` array: forward blocks, their reverse complement,
     // then a terminating spacer (`sjdbBuildIndex.cpp:31-40`).
     let mut gsj2 = Vec::with_capacity(2 * gsj.len() + 1);
