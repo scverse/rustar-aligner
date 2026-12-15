@@ -629,7 +629,8 @@ pub struct Parameters {
     pub clip5p_after_adapter_nbases: u32,
 
     /// Coverage signal output: `None` (default) or `bedGraph`. `wiggle` and a 2nd
-    /// word (`read1_5p`/`read2`) are rejected (see `Parameters::validate`)
+    /// word (`read1_5p`/`read2`) are rejected (see `Parameters::validate`). Needs
+    /// `--outSAMtype BAM SortedByCoordinate`: the signal is read from that BAM.
     #[arg(long = "outWigType", num_args = 1.., default_values_t = vec![String::from("None")])]
     pub out_wig_type: Vec<String>,
 
@@ -2267,6 +2268,17 @@ impl Parameters {
                 return Err(command.error(
                     ErrorKind::InvalidValue,
                     "the --outWigType 2nd word (read1_5p / read2) is not implemented; omit it",
+                ));
+            }
+            // STAR `Parameters.cpp:685`: the signal is read from the sorted BAM.
+            if params.run_mode() == RunMode::AlignReads && !params.bam_sorted_output() {
+                return Err(command.error(
+                    ErrorKind::ArgumentConflict,
+                    "EXITING because of fatal PARAMETER error: generating signal with \
+                     --outWigType requires sorted BAM\n\
+                     SOLUTION: re-run with --outSAMtype BAM SortedByCoordinate, or, \
+                     if you also need unsorted BAM, with --outSAMtype BAM SortedByCoordinate \
+                     Unsorted",
                 ));
             }
         }
@@ -3934,6 +3946,16 @@ mod tests {
 
         assert!(try_parse(&["--readFilesIn", "r.fq", "--outSAMtype", "BOGUS"]).is_err());
         assert!(try_parse(&["--readFilesIn", "r.fq", "--outSAMtype", "BAM"]).is_err());
+    }
+
+    #[test]
+    fn out_wig_type_needs_sorted_bam() {
+        let wig = ["--readFilesIn", "r.fq", "--outWigType", "bedGraph"];
+        assert!(try_parse(&wig).is_err());
+        assert!(try_parse(&[&wig[..], &["--outSAMtype", "BAM", "Unsorted"]].concat()).is_err());
+        assert!(
+            try_parse(&[&wig[..], &["--outSAMtype", "BAM", "SortedByCoordinate"]].concat()).is_ok()
+        );
     }
 
     #[test]
