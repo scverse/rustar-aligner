@@ -228,7 +228,8 @@ impl CoordinateSorter {
             let chunk = &mut self.chunks[self.cur];
             let off = chunk.len();
             chunk.extend_from_slice(raw);
-            self.keys.push((raw_sort_key(raw), self.cur as u32, off as u32));
+            self.keys
+                .push((raw_sort_key(raw), self.cur as u32, off as u32));
         }
         self.n_records += batch.len() as u64;
         if self.buffered_bytes() >= self.ram_limit {
@@ -1146,7 +1147,11 @@ mod tests {
             .iter()
             .map(|r| {
                 let name = String::from_utf8(r.name().unwrap().to_vec()).unwrap();
-                (name, r.reference_sequence_id(), r.alignment_start().map(|p| p.get()))
+                (
+                    name,
+                    r.reference_sequence_id(),
+                    r.alignment_start().map(|p| p.get()),
+                )
             })
             .collect();
         expected.sort_by_key(|(_, chr, pos)| (chr.unwrap(), pos.unwrap()));
