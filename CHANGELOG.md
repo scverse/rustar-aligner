@@ -19,6 +19,11 @@ Sections commonly used: Features, Bug fixes, Other changes.
   `--alignIntronMax` is spliced, with `N` in its CIGAR. It was soft-clipped here, or written
   with a `D`. On *C. elegans* with `--alignIntronMax 10000`, 17 reads across a 13,622 bp
   intron now match STAR, as do `SJ.out.tab` and `Log.final.out` (#395).
+- An annotated junction shorter than `--alignIntronMin` counts as a junction in the
+  short-exon check, as in STAR (`stitchWindowAligns.cpp:98-102`). It was taken for a
+  deletion there, so the next junction was read with its annotation and a 2 bp exon between
+  them passed: yeast read ERR12389696.6581810 got two extra alignments
+  (`5M19N2M93651N143M`, `NH:i:4` instead of 2) and `SJ.out.tab` two extra junctions.
 - A pair with one aligned mate is no longer reported as one unique location. Single-mate
   alignments now compete with pairs for the score range, the primary and `NH`, and pass the
   same `mappedFilter` and `--outFilterMultimapNmax` checks: a mate in a 3-copy repeat gets
