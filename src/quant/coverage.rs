@@ -366,6 +366,7 @@ mod tests {
 
     fn tr(blocks: &[(u64, u64)]) -> Transcript {
         Transcript {
+            annot_del: (0, 0),
             chr_idx: 0,
             genome_start: blocks[0].0,
             genome_end: blocks[blocks.len() - 1].1,

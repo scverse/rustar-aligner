@@ -675,6 +675,7 @@ mod tests {
 
     fn read_at(start: u64, end: u64, is_reverse: bool) -> Transcript {
         Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: start,

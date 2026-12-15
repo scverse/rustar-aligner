@@ -1347,6 +1347,7 @@ mod tests {
             .map(|&(_, l)| l)
             .sum();
         Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: chr,
             genome_start: g_start,

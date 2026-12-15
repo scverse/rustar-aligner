@@ -182,6 +182,7 @@ mod tests {
 
     fn tr_fwd(chr_idx: usize, genome_start: u64, len: u64) -> Transcript {
         Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx,
             genome_start,

@@ -24,6 +24,18 @@ Sections commonly used: Features, Bug fixes, Other changes.
   deletion there, so the next junction was read with its annotation and a 2 bp exon between
   them passed: yeast read ERR12389696.6581810 got two extra alignments
   (`5M19N2M93651N143M`, `NH:i:4` instead of 2) and `SJ.out.tab` two extra junctions.
+- A gap shorter than `--alignIntronMin` that is an annotated junction is spliced when
+  stitching finds it, as in STAR, which looks deletions up in the sjdb too
+  (`stitchAlignToTranscript.cpp:216-231`). It gets `N` in the CIGAR, the sjdb score instead of
+  the deletion penalty, and a line in `SJ.out.tab`; as in STAR it also still counts as a
+  deletion in `Log.final.out`. A read across a 15 bp annotated intron with a mismatch near it
+  was unmapped as too short here, or written with a `D`.
+- With `--peOverlapNbasesMin`, a junction of the merged read stays a junction in the two
+  mates whatever its length, as STAR copies the merged alignment's junctions
+  (`ReadAlign_peOverlapMergeMap.cpp:190-195`). An annotated junction shorter than
+  `--alignIntronMin` became a `D` with the deletion penalty, so the pair lost 34 points and
+  `SJ.out.tab` the junction. As in STAR, such a junction counts one deletion of length 1 in
+  `Log.final.out`.
 - A pair with one aligned mate is no longer reported as one unique location. Single-mate
   alignments now compete with pairs for the score range, the primary and `NH`, and pass the
   same `mappedFilter` and `--outFilterMultimapNmax` checks: a mate in a 3-copy repeat gets

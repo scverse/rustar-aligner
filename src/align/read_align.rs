@@ -1631,6 +1631,7 @@ mod tests {
     #[test]
     fn pair_g_length_is_stars_transcript_order_span() {
         let tr = |gs: u64, ge: u64, is_reverse: bool| Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: gs,
@@ -1733,6 +1734,7 @@ mod tests {
     /// A gapless forward or reverse transcript over the test genome.
     fn tx_at(start: u64, len: usize, is_reverse: bool) -> Transcript {
         Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: start,
@@ -1913,6 +1915,7 @@ mod tests {
 
         // Create two transcripts on same chromosome
         let t1 = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 1000,
@@ -1936,6 +1939,7 @@ mod tests {
         };
 
         let t2 = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 1200,
@@ -1971,6 +1975,7 @@ mod tests {
         params.align_mates_gap_max = 300;
 
         let t1 = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 1000,
@@ -1994,6 +1999,7 @@ mod tests {
         };
 
         let t2 = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 1300,
@@ -2031,6 +2037,7 @@ mod tests {
 
         // Mate1 is leftmost
         let t1 = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 1000,
@@ -2054,6 +2061,7 @@ mod tests {
         };
 
         let t2 = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 1200,
@@ -2088,6 +2096,7 @@ mod tests {
 
         // Create a transcript with conflicting strand motifs (mixed + and - within one transcript)
         let t_inconsistent = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 1000,
@@ -2112,6 +2121,7 @@ mod tests {
 
         // Create a transcript with consistent strand motifs (all + strand)
         let t_consistent = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 1000,
@@ -2192,6 +2202,7 @@ mod tests {
         // STAR reverse cluster: tlen = mate1.genome_end - mate2.genome_start = 1300 - 1000 = 300.
         // mate1 gets -tlen (negative) because mate2 (imate=0 in reverse cluster) is the left mate.
         let t1 = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 1200,
@@ -2215,6 +2226,7 @@ mod tests {
         };
 
         let t2 = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 1000,
@@ -2257,6 +2269,7 @@ mod tests {
         };
 
         let base_transcript = || Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 1000,
@@ -2344,6 +2357,7 @@ mod tests {
         use cigar::op::{Kind, Op};
 
         let transcript = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 1000,
@@ -2485,6 +2499,7 @@ mod tests {
             .map(|&(_, l)| l as u64)
             .sum();
         Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: start,

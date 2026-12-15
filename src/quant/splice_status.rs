@@ -872,6 +872,7 @@ mod tests {
             rpos += (e - s) as usize;
         }
         Transcript {
+            annot_del: (0, 0),
             chr_idx: chr,
             genome_start: off + blocks[0].0,
             genome_end: off + blocks.last().unwrap().1,
