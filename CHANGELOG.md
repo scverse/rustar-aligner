@@ -65,6 +65,13 @@ Sections commonly used: Features, Bug fixes, Other changes.
   read's transcript that hits the edge is kept at score 0, unextended, and
   every transcript of the merged read is split back into mates and rescored,
   not only the best ones.
+- `--peOverlapNbasesMin`: a pair whose merged mates protrude past each other
+  (mate 2 forward at 535973, mate 1 reverse at 535972) is written to SAM
+  without the proper-pair flag 0x2 (161/81, not 163/83), as in STAR. The flag
+  now follows STAR's SAM test, where the first mate may not start before the
+  second nor end after it beyond its soft clip; BAM output keeps 0x2 on every
+  pair, as STAR's does. On 500,000 2x150 C. elegans pairs, 6,015 pairs had
+  the wrong flag.
 
 - `--alignMatesGapMax` limits the gap between the mates, as in STAR, not the
   fragment span. A pair with mates at 33713 and 33997 (gap 184) was reported

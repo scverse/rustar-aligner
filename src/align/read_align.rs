@@ -1365,15 +1365,34 @@ fn try_pair_transcripts(
 
 /// Check if paired alignment is a proper pair (SAM flag 0x2).
 ///
-/// STAR's test (ReadAlign_outputTranscriptSAM.cpp:79-81) is geometric and fails only
-/// for mates that protrude past each other, which stitching already rejects with the
-/// default alignEndsProtrude 0. alignMatesGapMax plays no part in it.
+/// STAR's SAM test (ReadAlign_outputTranscriptSAM.cpp:79-81) is geometric: in
+/// transcript order (mate 1 first on the forward strand), the first mate may not start
+/// before the second, nor end after it, beyond its own soft clip. Stitching rejects
+/// such pairs with the default alignEndsProtrude 0, but the pairs converted from a
+/// `--peOverlapNbasesMin` merge (`peOverlapSEtoPE`) never pass that gate. The clips are
+/// in the clipped read's frame, as STAR's EX_R (`--clip*` bases are added at output).
+/// BAM output sets 0x2 on every two-mate alignment (ReadAlign_alignBAM.cpp:189-192).
+/// alignMatesGapMax plays no part in it.
 pub(crate) fn check_proper_pair(
-    _mate1_trans: &Transcript,
-    _mate2_trans: &Transcript,
-    _params: &Parameters,
+    mate1_trans: &Transcript,
+    mate2_trans: &Transcript,
+    params: &Parameters,
 ) -> bool {
-    true
+    use noodles::sam::alignment::record::cigar::op::{Kind, Op};
+    if params.bam_output() {
+        return true;
+    }
+    let (first, second) = if mate1_trans.is_reverse {
+        (mate2_trans, mate1_trans)
+    } else {
+        (mate1_trans, mate2_trans)
+    };
+    let clip = |op: Option<&Op>| {
+        op.filter(|op| op.kind() == Kind::SoftClip)
+            .map_or(0, |op| op.len() as u64)
+    };
+    first.genome_start <= second.genome_start + clip(first.cigar.first())
+        && first.genome_end <= second.genome_end + clip(second.cigar.last())
 }
 
 /// Calculate signed insert size (TLEN)
@@ -1960,6 +1979,61 @@ mod tests {
 
         // Distance = 300bp, within default limit (auto mode = unlimited)
         assert!(check_proper_pair(&t1, &t2, &params));
+    }
+
+    #[test]
+    fn test_check_proper_pair_protruding_mates() {
+        use cigar::op::{Kind, Op};
+        // SRR7155097.100080 under --peOverlapNbasesMin 10: mate 1 reverse 150M at
+        // 535971, mate 2 forward 149M1S at 535972. Mate 2 (first in transcript order)
+        // starts after mate 1, so STAR's SAM writes 81/161 without 0x2.
+        let mate = |start: u64, cigar: Vec<Op>, is_reverse: bool| {
+            let len: u64 = cigar
+                .iter()
+                .filter(|op| op.kind() == Kind::Match)
+                .map(|op| op.len() as u64)
+                .sum();
+            Transcript {
+                output_rank: 0,
+                chr_idx: 0,
+                genome_start: start,
+                genome_end: start + len,
+                is_reverse,
+                exons: vec![],
+                cigar,
+                score: 0,
+                n_mismatch: 0,
+                n_gap: 0,
+                n_junction: 0,
+                junction_motifs: vec![],
+                junction_annotated: vec![],
+                junction_strand: vec![],
+            }
+        };
+        let m1 = mate(535_971, vec![Op::new(Kind::Match, 150)], true);
+        let m2 = mate(
+            535_972,
+            vec![Op::new(Kind::Match, 149), Op::new(Kind::SoftClip, 1)],
+            false,
+        );
+        assert!(!check_proper_pair(&m1, &m2, &default_params()));
+        // A leading clip on the first mate covers the protruding base.
+        let m2_clipped = mate(
+            535_972,
+            vec![Op::new(Kind::SoftClip, 1), Op::new(Kind::Match, 149)],
+            false,
+        );
+        assert!(check_proper_pair(&m1, &m2_clipped, &default_params()));
+        // BAM output sets 0x2 regardless (ReadAlign_alignBAM.cpp:189-192).
+        let bam = Parameters::parse_from([
+            "rustar-aligner",
+            "--readFilesIn",
+            "test.fq",
+            "--outSAMtype",
+            "BAM",
+            "Unsorted",
+        ]);
+        assert!(check_proper_pair(&m1, &m2, &bam));
     }
 
     #[test]
