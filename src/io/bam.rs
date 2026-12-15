@@ -61,43 +61,36 @@ pub struct BamWriter<W: Write + Send + 'static = BufWriter<File>> {
     header: sam::Header,
 }
 
-/// Sort key for coordinate-sorted output. Unmapped records (no reference or no
-/// position) sort to the end, matching STAR.
-fn sort_key(record: &RecordBuf) -> (usize, usize) {
-    match (record.reference_sequence_id(), record.alignment_start()) {
-        (Some(chr), Some(pos)) => (chr, pos.get()),
-        _ => (usize::MAX, 0),
+/// Sort key of one encoded record (`block_size` prefix included), read from
+/// its `refID` and `pos` fields. Unmapped records (no reference or no position)
+/// sort to the end, matching STAR.
+fn raw_sort_key(raw: &[u8]) -> (usize, usize) {
+    let ref_id = i32::from_le_bytes(raw[4..8].try_into().unwrap());
+    let pos = i32::from_le_bytes(raw[8..12].try_into().unwrap());
+    if ref_id >= 0 && pos >= 0 {
+        (ref_id as usize, pos as usize + 1)
+    } else {
+        (usize::MAX, 0)
     }
 }
 
-/// Estimate of the heap bytes a buffered `RecordBuf` occupies.
-///
-/// Counts the variable-length fields plus a fixed allowance for the struct, its
-/// five `Vec`/`BString` headers, and per-allocation allocator slack. Calibrated
-/// against measured RSS growth: an unbounded sort of 100 bp single-end records
-/// with the default `NH HI AS nM` tags grows at 723 B/record, and the constants
-/// below yield 768 B for that shape, so the estimate sits just above actual.
-///
-/// Erring high is the safe direction — the sorter spills once the running total
-/// crosses the budget, so over-counting spills early. Note that the *realized*
-/// sort footprint is about 1.4x the configured budget rather than 1.0x, because
-/// the batch being copied in, the spill compressor, and the merge readers all sit
-/// outside this accounting.
-fn estimated_record_bytes(record: &RecordBuf) -> u64 {
-    /// `RecordBuf` itself, its `Vec`/`BString` headers, and allocator slack.
-    const FIXED_OVERHEAD: u64 = 320;
-    /// `record_buf::Cigar` holds `Vec<Op>`; `Op` is a (Kind, usize) pair.
-    const CIGAR_OP_BYTES: u64 = 16;
-    /// A tag/value pair in the data map, averaged over the tags STAR emits.
-    const DATA_FIELD_BYTES: u64 = 56;
-
-    FIXED_OVERHEAD
-        + record.name().map_or(0, |name| name.len() as u64)
-        + record.sequence().len() as u64
-        + record.quality_scores().len() as u64
-        + record.cigar().as_ref().len() as u64 * CIGAR_OP_BYTES
-        + record.data().len() as u64 * DATA_FIELD_BYTES
+/// The encoded record starting at `off` in `buf`, `block_size` prefix included.
+fn raw_record(buf: &[u8], off: usize) -> &[u8] {
+    let len = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
+    &buf[off..off + 4 + len]
 }
+
+/// `(sort key, arena chunk, offset in chunk)` of one buffered record.
+type SortEntry = ((usize, usize), u32, u32);
+
+/// Bytes of sort index kept per buffered record.
+const SORT_ENTRY_BYTES: u64 = std::mem::size_of::<SortEntry>() as u64;
+
+/// Size of one arena chunk. Fixed-size chunks never reallocate, so the buffer
+/// holds no doubling slack and leaves no abandoned smaller copies behind.
+/// Tiny under test, so the sorter tests cross chunk boundaries and overflow
+/// a chunk with a single record.
+const ARENA_CHUNK: usize = if cfg!(test) { 100 } else { 4 << 20 };
 
 /// Coordinate-sort RAM budget when `--limitBAMsortRAM` is 0.
 ///
@@ -170,8 +163,17 @@ fn sort_temp_dir(params: &Parameters) -> std::path::PathBuf {
 /// order, `sort_by_key` is stable within a run, and the merge breaks ties on run
 /// index, so records sharing a coordinate keep their input order.
 struct CoordinateSorter {
-    records: Vec<RecordBuf>,
-    buffered_bytes: u64,
+    /// Buffered records, BAM-encoded back to back in fixed chunks
+    /// (`block_size` prefix included, as in a run file): a fraction of the
+    /// memory of `RecordBuf`s, and spills and output copy the bytes instead of
+    /// re-encoding them. Chunks are kept across spills and refilled.
+    chunks: Vec<Vec<u8>>,
+    /// Chunk being filled.
+    cur: usize,
+    /// Encodes one record at a time before it is copied into a chunk.
+    encoder: bam::io::Writer<Vec<u8>>,
+    /// One entry per buffered record, in input order.
+    keys: Vec<SortEntry>,
     runs: Vec<tempfile::TempPath>,
     header: sam::Header,
     header_text: Vec<u8>,
@@ -186,8 +188,10 @@ impl CoordinateSorter {
     fn new(header: sam::Header, header_text: Vec<u8>, params: &Parameters) -> Self {
         Self {
             header_text,
-            records: Vec::new(),
-            buffered_bytes: 0,
+            chunks: Vec::new(),
+            cur: 0,
+            encoder: bam::io::Writer::from(Vec::new()),
+            keys: Vec::new(),
             runs: Vec::new(),
             header,
             compression: params.out_bam_compression,
@@ -199,16 +203,51 @@ impl CoordinateSorter {
     }
 
     fn push_batch(&mut self, batch: &[RecordBuf]) -> Result<(), Error> {
-        self.records.reserve(batch.len());
+        self.keys.reserve(batch.len());
         for record in batch {
-            self.buffered_bytes += estimated_record_bytes(record);
-            self.records.push(record.clone());
+            self.encoder.get_mut().clear();
+            self.encoder.write_alignment_record(&self.header, record)?;
+            let raw = self.encoder.get_ref();
+            // Fill chunks in order; a new chunk (or a reused one too small for
+            // an oversized record) is sized to take the record whole.
+            let fresh = || Vec::with_capacity(ARENA_CHUNK.max(raw.len()));
+            loop {
+                let Some(chunk) = self.chunks.get_mut(self.cur) else {
+                    self.chunks.push(fresh());
+                    break;
+                };
+                if chunk.capacity() - chunk.len() >= raw.len() {
+                    break;
+                }
+                if chunk.is_empty() {
+                    *chunk = fresh();
+                    break;
+                }
+                self.cur += 1;
+            }
+            let chunk = &mut self.chunks[self.cur];
+            let off = chunk.len();
+            chunk.extend_from_slice(raw);
+            self.keys.push((raw_sort_key(raw), self.cur as u32, off as u32));
         }
         self.n_records += batch.len() as u64;
-        if self.buffered_bytes >= self.ram_limit {
+        if self.buffered_bytes() >= self.ram_limit {
             self.spill()?;
         }
         Ok(())
+    }
+
+    fn buffered_bytes(&self) -> u64 {
+        let filled: usize = self.chunks[..(self.cur + 1).min(self.chunks.len())]
+            .iter()
+            .map(Vec::len)
+            .sum();
+        filled as u64 + self.keys.len() as u64 * SORT_ENTRY_BYTES
+    }
+
+    /// The encoded record behind a sort entry.
+    fn raw(&self, &(_, chunk, off): &SortEntry) -> &[u8] {
+        raw_record(&self.chunks[chunk as usize], off as usize)
     }
 
     /// Create an empty spill-run file beside the output.
@@ -226,38 +265,40 @@ impl CoordinateSorter {
 
     /// Sort the in-memory buffer and append it as a spill run.
     fn spill(&mut self) -> Result<(), Error> {
-        if self.records.is_empty() {
+        if self.keys.is_empty() {
             return Ok(());
         }
-        self.records.sort_by_key(sort_key);
+        // Stable, so records sharing a coordinate keep their input order.
+        self.keys.sort_by_key(|&(key, ..)| key);
 
         let temp = self.new_run()?;
         // Headerless: `Reader::read_record_buf` ignores the header entirely, so
         // runs carry only record blocks and never re-parse reference names.
-        let mut writer = bam::io::Writer::from(make_bgzf_writer(
+        let mut writer = make_bgzf_writer(
             BufWriter::new(temp.as_file().try_clone()?),
             self.compression,
             self.threads,
-        )?);
-        for record in &self.records {
-            writer.write_alignment_record(&self.header, record)?;
+        )?;
+        for entry in &self.keys {
+            writer.write_all(self.raw(entry))?;
         }
         // Finish and flush explicitly rather than on drop, so a failure to write
         // the run surfaces here instead of being swallowed and read back short.
-        writer.get_mut().finish()?.flush()?;
+        writer.finish()?.flush()?;
         log::debug!(
             "Coordinate sort: spilled run {} ({} records, ~{} MiB)",
             self.runs.len(),
-            self.records.len(),
-            self.buffered_bytes >> 20
+            self.keys.len(),
+            self.buffered_bytes() >> 20
         );
         self.runs.push(temp.into_temp_path());
         // Keep the capacity: it is the budget, so holding one stable allocation
         // for the whole run is both correct and cheaper than releasing it and
         // growing back from zero (which leaves a doubling series of abandoned
         // blocks behind on every spill).
-        self.records.clear();
-        self.buffered_bytes = 0;
+        self.chunks.iter_mut().for_each(Vec::clear);
+        self.cur = 0;
+        self.keys.clear();
         Ok(())
     }
 
@@ -269,31 +310,19 @@ impl CoordinateSorter {
         &mut self,
         out: W,
         destination: &str,
-        mut finalize: Option<&mut dyn FnMut(&mut RecordBuf)>,
+        finalize: Option<&mut dyn FnMut(&mut RecordBuf)>,
     ) -> Result<(), Error> {
         let spilled_runs = self.runs.len();
         self.reduce_runs()?;
-        self.records.sort_by_key(sort_key);
+        self.keys.sort_by_key(|&(key, ..)| key);
 
         let mut bgzf = make_bgzf_writer(out, self.compression, self.threads)?;
         write_bam_header_lenient(&mut bgzf, &self.header, &self.header_text)?;
         let mut writer = bam::io::Writer::from(bgzf);
 
-        let written = if self.runs.is_empty() {
-            // Nothing spilled: identical to the previous in-memory-only path.
-            for record in &mut self.records {
-                if let Some(finalize) = finalize.as_mut() {
-                    finalize(record);
-                }
-                writer.write_alignment_record(&self.header, record)?;
-            }
-            self.records.len() as u64
-        } else {
-            let runs = std::mem::take(&mut self.runs);
-            let written = self.merge(&runs, Some(&self.records), &mut writer, finalize)?;
-            drop(runs);
-            written
-        };
+        let runs = std::mem::take(&mut self.runs);
+        let written = self.merge(&runs, true, &mut writer, finalize)?;
+        drop(runs);
         writer.get_mut().finish()?.flush()?;
 
         if written != self.n_records {
@@ -334,7 +363,7 @@ impl CoordinateSorter {
                     self.compression,
                     self.threads,
                 )?);
-                self.merge(&group, None, &mut writer, None)?;
+                self.merge(&group, false, &mut writer, None)?;
                 writer.get_mut().finish()?.flush()?;
                 // Dropping `group` here deletes the consumed runs, so scratch use
                 // does not grow across passes.
@@ -350,12 +379,13 @@ impl CoordinateSorter {
         Ok(())
     }
 
-    /// K-way merge `runs` (and optionally an in-memory `tail`, which sorts last on
-    /// ties) into `writer`. Returns the number of records written.
+    /// K-way merge `runs` (and, with `with_tail`, the sorted in-memory buffer,
+    /// which sorts last on ties) into `writer`. Returns the number of records
+    /// written. Records are copied as encoded; only `finalize` decodes one.
     fn merge<W: Write + Send + 'static>(
         &self,
         runs: &[tempfile::TempPath],
-        tail: Option<&[RecordBuf]>,
+        with_tail: bool,
         writer: &mut bam::io::Writer<BgzfWriter<W>>,
         mut finalize: Option<&mut dyn FnMut(&mut RecordBuf)>,
     ) -> Result<u64, Error> {
@@ -365,73 +395,83 @@ impl CoordinateSorter {
         let mut readers = Vec::with_capacity(runs.len());
         for path in runs {
             let file = File::open(path).map_err(|source| Error::io(source, path))?;
-            readers.push(bam::io::Reader::new(BufReader::new(file)));
+            readers.push(bgzf::io::Reader::new(BufReader::new(file)));
         }
         // The unspilled tail is the last run, so it keeps the highest run index
         // and therefore loses coordinate ties to everything written before it.
         let tail_run = readers.len();
-        let mut tail = tail.unwrap_or(&[]).iter();
-        // Hoisted: noodles' BAM record decoder ignores this argument, so it must
-        // not be rebuilt per record.
-        let decode_header = sam::Header::default();
+        let mut tail = self.keys[..if with_tail { self.keys.len() } else { 0 }].iter();
 
-        let mut heads: Vec<Option<RecordBuf>> = Vec::with_capacity(tail_run + 1);
+        // The current record of each spill run; the tail's is in `tail_head`.
+        let mut heads: Vec<Vec<u8>> = vec![Vec::new(); tail_run];
+        let mut tail_head: Option<&SortEntry> = None;
         let mut heap: BinaryHeap<Reverse<((usize, usize), usize)>> = BinaryHeap::new();
         for (run, (reader, path)) in readers.iter_mut().zip(runs).enumerate() {
-            let record = read_run_record(reader, path, &decode_header)?;
-            if let Some(record) = &record {
-                heap.push(Reverse((sort_key(record), run)));
+            if read_run_record(reader, path, &mut heads[run])? {
+                heap.push(Reverse((raw_sort_key(&heads[run]), run)));
             }
-            heads.push(record);
         }
-        let tail_head = tail.next().cloned();
-        if let Some(record) = &tail_head {
-            heap.push(Reverse((sort_key(record), tail_run)));
+        if let Some(entry) = tail.next() {
+            tail_head = Some(entry);
+            heap.push(Reverse((entry.0, tail_run)));
         }
-        heads.push(tail_head);
 
+        let mut decoded = RecordBuf::default();
         let mut written = 0u64;
         while let Some(Reverse((_, run))) = heap.pop() {
-            let mut record = heads[run]
-                .take()
-                .ok_or_else(|| Error::Alignment("BAM sort merge lost a record".to_string()))?;
+            let raw = if run == tail_run {
+                let entry = tail_head
+                    .take()
+                    .ok_or_else(|| Error::Alignment("BAM sort merge lost a record".to_string()))?;
+                self.raw(entry)
+            } else {
+                &heads[run][..]
+            };
             if let Some(finalize) = finalize.as_mut() {
-                finalize(&mut record);
+                bam::io::Reader::from(raw)
+                    .read_record_buf(&self.header, &mut decoded)
+                    .map_err(|source| Error::Alignment(format!("BAM sort merge: {source}")))?;
+                finalize(&mut decoded);
+                writer.write_alignment_record(&self.header, &decoded)?;
+            } else {
+                writer.get_mut().write_all(raw)?;
             }
-            writer.write_alignment_record(&self.header, &record)?;
             written += 1;
 
-            let next = if run == tail_run {
-                tail.next().cloned()
-            } else {
-                read_run_record(&mut readers[run], &runs[run], &decode_header)?
-            };
-            if let Some(record) = &next {
-                heap.push(Reverse((sort_key(record), run)));
+            if run == tail_run {
+                if let Some(entry) = tail.next() {
+                    tail_head = Some(entry);
+                    heap.push(Reverse((entry.0, run)));
+                }
+            } else if read_run_record(&mut readers[run], &runs[run], &mut heads[run])? {
+                heap.push(Reverse((raw_sort_key(&heads[run]), run)));
             }
-            heads[run] = next;
         }
         Ok(written)
     }
 }
 
-/// Read the next record from a spill run, or `None` at end of run.
-///
-/// `header` is passed through to noodles, which ignores it — reference sequence
-/// ids are plain indices, so runs need no reference list.
+/// Read the next encoded record of a spill run into `buf` (`block_size` prefix
+/// included). `false` at end of run.
 fn read_run_record<R: std::io::Read>(
-    reader: &mut bam::io::Reader<bgzf::io::Reader<R>>,
+    reader: &mut R,
     path: &Path,
-    header: &sam::Header,
-) -> Result<Option<RecordBuf>, Error> {
-    let mut record = RecordBuf::default();
-    match reader
-        .read_record_buf(header, &mut record)
-        .map_err(|source| Error::io(source, path))?
-    {
-        0 => Ok(None),
-        _ => Ok(Some(record)),
+    buf: &mut Vec<u8>,
+) -> Result<bool, Error> {
+    let mut size = [0u8; 4];
+    match reader.read_exact(&mut size) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(false),
+        Err(source) => return Err(Error::io(source, path)),
     }
+    let len = u32::from_le_bytes(size) as usize;
+    buf.clear();
+    buf.extend_from_slice(&size);
+    buf.resize(4 + len, 0);
+    reader
+        .read_exact(&mut buf[4..])
+        .map_err(|source| Error::io(source, path))?;
+    Ok(true)
 }
 
 /// BAM file writer that sorts records by coordinate with bounded memory,
@@ -1087,6 +1127,36 @@ mod tests {
     }
 
     #[test]
+    fn test_sorted_bam_records_larger_than_an_arena_chunk() {
+        // Every third record has a 150 bp SEQ+QUAL, larger than the test
+        // `ARENA_CHUNK` on its own; the rest share chunks.
+        let records: Vec<_> = (0..60usize)
+            .map(|i| {
+                let mut r = placed_record(&format!("r{i:02}"), Some(i % 2), Some((i * 7) % 20 + 1));
+                if i % 3 == 0 {
+                    *r.sequence_mut() =
+                        noodles::sam::alignment::record_buf::Sequence::from(vec![b'A'; 150]);
+                    *r.quality_scores_mut() =
+                        noodles::sam::alignment::record_buf::QualityScores::from(vec![30u8; 150]);
+                }
+                r
+            })
+            .collect();
+        let mut expected: Vec<_> = records
+            .iter()
+            .map(|r| {
+                let name = String::from_utf8(r.name().unwrap().to_vec()).unwrap();
+                (name, r.reference_sequence_id(), r.alignment_start().map(|p| p.get()))
+            })
+            .collect();
+        expected.sort_by_key(|(_, chr, pos)| (chr.unwrap(), pos.unwrap()));
+        for (ram_limit, batch) in [(1 << 30, 60), (1, 1), (700, 5)] {
+            let (decoded, _) = sorted_output(&records, ram_limit, batch);
+            assert_eq!(decoded, expected, "ram_limit={ram_limit} batch={batch}");
+        }
+    }
+
+    #[test]
     fn test_bam_sort_ram_default_is_bounded() {
         // `--limitBAMsortRAM 0` must resolve to a fixed budget, never "unlimited",
         // and must not scale with the genome (which would enlarge the buffer
@@ -1099,20 +1169,6 @@ mod tests {
 
         params.limit_bam_sort_ram = 12345;
         assert_eq!(resolve_bam_sort_ram(&params), 12345);
-    }
-
-    #[test]
-    fn test_record_size_estimate_tracks_record_contents() {
-        let small = placed_record("r", Some(0), Some(1));
-        let mut large = placed_record("r", Some(0), Some(1));
-        *large.sequence_mut() =
-            noodles::sam::alignment::record_buf::Sequence::from(vec![b'A'; 150]);
-        *large.quality_scores_mut() =
-            noodles::sam::alignment::record_buf::QualityScores::from(vec![30u8; 150]);
-        assert!(
-            estimated_record_bytes(&large) >= estimated_record_bytes(&small) + 300,
-            "estimate must account for SEQ and QUAL"
-        );
     }
 
     #[test]

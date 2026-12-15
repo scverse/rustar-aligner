@@ -517,6 +517,43 @@ pub struct SeedCluster {
 ///
 /// # Returns
 /// Vector of seed clusters, one per window with assigned seeds
+/// STAR's `winBin` (`[strand][bin] -> window`): a dense per-strand table
+/// rather than a hash map, as STAR has it. Entries carry the stamp of the read
+/// that wrote them, so a new read starts with an empty table without clearing
+/// it; bins past the end read as empty.
+#[derive(Default)]
+struct WinBins {
+    stamp: u32,
+    /// `stamp << 32 | window` per bin, one table per strand.
+    slots: [Vec<u64>; 2],
+}
+
+impl WinBins {
+    fn reset(&mut self) {
+        if self.stamp == u32::MAX {
+            self.slots.iter_mut().for_each(|v| v.fill(0));
+            self.stamp = 0;
+        }
+        self.stamp += 1;
+    }
+
+    #[inline]
+    fn get(&self, strand: bool, bin: u64) -> Option<usize> {
+        let v = *self.slots[usize::from(strand)].get(bin as usize)?;
+        ((v >> 32) as u32 == self.stamp).then_some(v as u32 as usize)
+    }
+
+    #[inline]
+    fn insert(&mut self, strand: bool, bin: u64, window: usize) {
+        let t = &mut self.slots[usize::from(strand)];
+        let bin = bin as usize;
+        if bin >= t.len() {
+            t.resize(bin + 1, 0);
+        }
+        t[bin] = (u64::from(self.stamp) << 32) | window as u64;
+    }
+}
+
 pub fn cluster_seeds(
     seeds: &[Seed],
     index: &GenomeIndex,
@@ -524,10 +561,6 @@ pub fn cluster_seeds(
     read_len: usize,
     _debug: bool,
 ) -> Vec<SeedCluster> {
-    // Integer-keyed maps in this hot path (the #1 align hotspot, ~19% self-time):
-    // FxHash, not the default SipHash, and pre-sized to avoid rehashing.
-    use rustc_hash::FxHashMap;
-
     let win_bin_nbits = params.win_bin_nbits;
     let win_anchor_dist_nbins = params.win_anchor_dist_nbins;
     let win_flank_nbins = params.win_flank_nbins;
@@ -654,12 +687,10 @@ pub fn cluster_seeds(
     // Taken out of the cell rather than borrowed across the body, so a nested
     // call (there is none today) would get a fresh map instead of panicking.
     thread_local! {
-        static WIN_BIN: std::cell::RefCell<FxHashMap<(bool, u64), usize>> =
-            std::cell::RefCell::new(FxHashMap::default());
+        static WIN_BIN: std::cell::RefCell<WinBins> = std::cell::RefCell::new(WinBins::default());
     }
     let mut win_bin = WIN_BIN.with(|c| std::mem::take(&mut *c.borrow_mut()));
-    win_bin.clear();
-    win_bin.reserve(anchor_indices.len() * 2);
+    win_bin.reset();
 
     for &anchor_idx in &anchor_indices {
         let anchor = &seeds[anchor_idx];
@@ -700,7 +731,7 @@ pub fn cluster_seeds(
                 // assignAlignToWindow. We match this by not adding entries here.
 
                 // Check if this bin already has a window (STAR: skip creation, just assign)
-                if let Some(&win_idx) = win_bin.get(&(strand, anchor_bin)) {
+                if let Some(win_idx) = win_bin.get(strand, anchor_bin) {
                     let window = &mut windows[win_idx];
                     if window.alive && window.chr_idx == chr_idx {
                         window.actual_start = window.actual_start.min(forward_pos);
@@ -717,7 +748,7 @@ pub fn cluster_seeds(
                 for scan_bin in
                     (anchor_bin.saturating_sub(win_anchor_dist_nbins as u64)..anchor_bin).rev()
                 {
-                    if let Some(&win_idx) = win_bin.get(&(strand, scan_bin)) {
+                    if let Some(win_idx) = win_bin.get(strand, scan_bin) {
                         if windows[win_idx].alive && windows[win_idx].chr_idx == chr_idx {
                             merge_left = Some(win_idx);
                         }
@@ -727,7 +758,7 @@ pub fn cluster_seeds(
 
                 let mut merge_right: Option<usize> = None;
                 for scan_bin in (anchor_bin + 1)..=(anchor_bin + win_anchor_dist_nbins as u64) {
-                    if let Some(&win_idx) = win_bin.get(&(strand, scan_bin)) {
+                    if let Some(win_idx) = win_bin.get(strand, scan_bin) {
                         if windows[win_idx].alive && windows[win_idx].chr_idx == chr_idx {
                             merge_right = Some(win_idx);
                         }
@@ -755,7 +786,7 @@ pub fn cluster_seeds(
 
                         // Update winBin for all bins from left to right
                         for bin in left_window.bin_start..=left_window.bin_end {
-                            win_bin.insert((strand, bin), left_idx);
+                            win_bin.insert(strand, bin, left_idx);
                         }
                     }
                     (Some(idx), _) | (_, Some(idx)) => {
@@ -768,13 +799,13 @@ pub fn cluster_seeds(
 
                         // Update winBin for newly covered bins
                         for bin in window.bin_start..=window.bin_end {
-                            win_bin.insert((strand, bin), idx);
+                            win_bin.insert(strand, bin, idx);
                         }
                     }
                     _ => {
                         // No merge: create new window
                         let new_idx = windows.len();
-                        win_bin.insert((strand, anchor_bin), new_idx);
+                        win_bin.insert(strand, anchor_bin, new_idx);
                         windows.push(Window {
                             bin_start: anchor_bin,
                             bin_end: anchor_bin,
@@ -830,10 +861,10 @@ pub fn cluster_seeds(
         // one's claim; it does not keep the first owner.
         let strand = window.is_reverse;
         for bin in new_start..old_start {
-            win_bin.insert((strand, bin), win_idx);
+            win_bin.insert(strand, bin, win_idx);
         }
         for bin in (old_end + 1)..=new_end {
-            win_bin.insert((strand, bin), win_idx);
+            win_bin.insert(strand, bin, win_idx);
         }
     }
 
@@ -870,8 +901,17 @@ pub fn cluster_seeds(
         sj_a: Option<usize>, // STAR: WA_sjA (overlap dedup must match it)
     }
 
-    let mut win_candidates: Vec<Vec<WinCandidate>> =
-        (0..windows.len()).map(|_| Vec::new()).collect();
+    // One candidate list per window, kept with its capacity across reads on
+    // this thread (growing them was a fixed allocation cost on every read).
+    thread_local! {
+        static WIN_CAND: std::cell::RefCell<Vec<Vec<WinCandidate>>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let mut win_candidates = WIN_CAND.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    win_candidates.iter_mut().for_each(Vec::clear);
+    if win_candidates.len() < windows.len() {
+        win_candidates.resize_with(windows.len(), Vec::new);
+    }
 
     for (seed_idx, seed) in seeds.iter().enumerate() {
         let n_loci = seed.sa_end - seed.sa_start;
@@ -892,17 +932,17 @@ pub fn cluster_seeds(
                     .flatten()
             {
                 let length = sub_length;
-                let chr_idx = match index.genome.position_to_chr(forward_pos) {
-                    Some(info) => info.0,
-                    None => continue,
-                };
-
-                let seed_bin = forward_pos >> win_bin_nbits;
-
-                let win_idx = match win_bin.get(&(strand, seed_bin)) {
-                    Some(&idx) if windows[idx].alive && windows[idx].chr_idx == chr_idx => idx,
+                // Window first: most loci of a repetitive seed land in no
+                // window, and the chromosome search is only needed for those
+                // that do.
+                let win_idx = match win_bin.get(strand, forward_pos >> win_bin_nbits) {
+                    Some(idx) if windows[idx].alive => idx,
                     _ => continue,
                 };
+                match index.genome.position_to_chr(forward_pos) {
+                    Some((chr_idx, _)) if windows[win_idx].chr_idx == chr_idx => {}
+                    _ => continue,
+                }
 
                 let derived_read_pos = seed.read_pos + read_off;
                 let ps_rstart = if windows[win_idx].is_reverse {
@@ -1079,8 +1119,11 @@ pub fn cluster_seeds(
         }
     }
 
+    WIN_CAND.with(|c| *c.borrow_mut() = win_candidates);
+
     // STAR: if any window hit MARKER_TOO_MANY_ANCHORS_PER_WINDOW, abort entire read
     if too_many_anchors {
+        WIN_BIN.with(|c| *c.borrow_mut() = win_bin);
         return Vec::new();
     }
 
