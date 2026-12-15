@@ -421,8 +421,6 @@ fn align_read_inner(
 
     // Step 3: Stitch seeds within each cluster
     let mut scorer = AlignmentScorer::from_params(params);
-    // Only the merged mates run without the mapped filter.
-    scorer.keep_end_to_end_kills = !mapped_filter;
     scorer.n_mm_max = params.mismatch_nmax_total(read_seq.len());
     let mut transcripts = Vec::new();
     // STAR's `trAll`: every window's transcripts, before any cross-window
@@ -847,6 +845,13 @@ pub fn align_paired_read(
         let mut chim_window: Vec<crate::chimeric::WinTr> = Vec::new();
         let str_ = u8::from(stitch_is_reverse);
         for wt in &wts {
+            // A window transcript at score 0 or less (floored, after an end-to-end
+            // extension over adapter or into a chromosome edge) only takes part in the
+            // window's dedup: STAR's `trBest` starts at score 0 and needs more
+            // (`ReadAlign_stitchPieces.cpp:328`), so a read with nothing else is "other".
+            if wt.window_score <= 0 {
+                continue;
+            }
             let split_result =
                 split_combined_wt(wt, len1, len2, stitch_is_reverse, scorer.align_intron_min);
             if let Some((m1_wt, m2_wt)) = split_result {

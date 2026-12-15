@@ -26,6 +26,12 @@ Sections commonly used: Features, Bug fixes, Other changes.
   stays `trBest` and fails `mappedFilter` on mismatches; rustar-aligner rejected the stitch
   and reported a lower-scoring single-mate transcript instead. On C. elegans 500k PE 2x150 this moved 437 reads (STAR
   535 / 9,496, rustar-aligner 98 / 9,933 before); alignments are unchanged.
+- `--alignEndsType EndToEnd`: a window transcript whose score is 0 or less once the
+  genomic-length penalty is added (an extension over adapter, or one stopped by a
+  chromosome edge) is kept at score 0, as STAR floors it, and is never the read's best. A
+  pair whose transcripts all score 0 is now "unmapped: other" in `Log.final.out`, as in
+  STAR, not "too short" (DIVERGENCE.md §5). With `--chimSegmentMin` as well, this moved
+  663 of the yeast 10k pairs.
 - A pair with one aligned mate is no longer reported as one unique location. Single-mate
   alignments now compete with pairs for the score range, the primary and `NH`, and pass the
   same `mappedFilter` and `--outFilterMultimapNmax` checks: a mate in a 3-copy repeat gets
