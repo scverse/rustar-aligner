@@ -1421,7 +1421,7 @@ pub struct Parameters {
     #[arg(long = "soloCBmatchWLtype", default_value = "1MM_multi")]
     pub solo_cb_match_wl_type: String,
 
-    /// `CB`: write `Solo.out/<feature>/CellReads.stats`, a per-cell-barcode
+    /// `Standard`: write `Solo.out/<feature>/CellReads.stats` (Gene, GeneFull), a per-cell-barcode
     /// summary of what happened to the reads carrying it. `None` (the default)
     /// writes nothing.
     #[arg(long = "soloCellReadStats", default_value = "None")]
@@ -2677,12 +2677,13 @@ impl Parameters {
                      SOLUTION: rerun with --soloUMIfiltering MultiGeneUMI_CR --soloUMIdedup 1MM_CR",
                 ));
             }
-            // --soloCellReadStats: `CB` is the only value STAR defines.
-            if !matches!(params.solo_cell_read_stats.as_str(), "CB" | "None") {
+            // --soloCellReadStats: STAR takes `None` or `Standard` (`ParametersSolo.cpp:441-453`).
+            if !matches!(params.solo_cell_read_stats.as_str(), "Standard" | "None") {
                 return Err(command.error(
                     ErrorKind::InvalidValue,
                     format!(
-                        "unknown --soloCellReadStats '{}'; expected CB or None",
+                        "unrecognized option in --soloCellReadStats={}\n\
+                         SOLUTION: use allowed options: None OR Standard",
                         params.solo_cell_read_stats
                     ),
                 ));

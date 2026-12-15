@@ -2297,6 +2297,7 @@ struct SoloReadProduct {
     per_feature: Vec<crate::solo::FeatureOutcome>,
     sj: crate::solo::SjRecords,
     velocyto: Option<crate::solo::VelocytoRecord>,
+    cell_read: Option<crate::solo::cell_reads::CellReadEvent>,
 }
 
 impl SoloReadProduct {
@@ -2309,6 +2310,7 @@ impl SoloReadProduct {
             per_feature: outcome.per_feature,
             sj: outcome.sj,
             velocyto: outcome.velocyto,
+            cell_read: outcome.cell_read,
         }
     }
 }
@@ -2425,9 +2427,15 @@ fn consume_solo_products<W: AlignmentWriter + ?Sized>(
     // STAR's no-feature records, per feature (readInfo is per feature).
     let mut no_feature: Vec<Vec<SoloCountRecord>> = (0..n_feat).map(|_| Vec::new()).collect();
     let mut no_feature_multi: Vec<Vec<SoloMultiRecord>> = (0..n_feat).map(|_| Vec::new()).collect();
+    // `CellReads.stats` is filled in input order, as STAR's single pass over
+    // its records (`SoloReadFeature_inputRecords.cpp`).
+    let mut cell_reads = solo.cell_read_stats.as_ref().map(|m| m.lock().unwrap());
     for result in products {
         let product = result?;
         writer.write_batch(&product.sam_records.records)?;
+        if let (Some(st), Some(ev)) = (cell_reads.as_mut(), &product.cell_read) {
+            st.add(ev);
+        }
         for (fi, fo) in product.per_feature.into_iter().enumerate() {
             if let Some(r) = fo.record {
                 feat_records[fi].push(r);
@@ -2448,6 +2456,7 @@ fn consume_solo_products<W: AlignmentWriter + ?Sized>(
         sj_batch.append(product.sj);
         velo_batch.extend(product.velocyto);
     }
+    drop(cell_reads);
     for (fi, recorder) in solo.recorders.iter().enumerate() {
         recorder.extend(
             std::mem::take(&mut feat_records[fi]),
