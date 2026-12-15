@@ -1204,7 +1204,8 @@ fn knee_cr22(umis_desc: &[u64], n_expected: usize, max_pct: f64, max_min_ratio: 
     }
     let idx = ((n_expected as f64 * (1.0 - max_pct)).round() as usize).min(umis_desc.len() - 1);
     let robust_max = umis_desc[idx] as f64;
-    (robust_max / max_min_ratio).ceil() as u64
+    // `int(round(nUMImax/maxMinRatio))`, at least 1 (`SoloFeature_cellFiltering.cpp:50-53`).
+    ((robust_max / max_min_ratio).round() as u64).max(1)
 }
 
 /// Whitelist indices of called cells (sorted ascending) per `--soloCellFilter`.
@@ -3155,6 +3156,10 @@ mod tests {
         assert_eq!(thr, 100);
         let cells = umis.iter().filter(|&&u| u >= thr).count();
         assert_eq!(cells, 100); // the 100 real cells, none of the ambient tail
+        // STAR rounds nUMImax/maxMinRatio, and the threshold is at least 1.
+        assert_eq!(knee_cr22(&[11], 3000, 0.99, 10.0), 1);
+        assert_eq!(knee_cr22(&[15], 3000, 0.99, 10.0), 2);
+        assert_eq!(knee_cr22(&[4], 3000, 0.99, 10.0), 1);
     }
 
     fn umi(s: &str) -> u64 {

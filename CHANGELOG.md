@@ -13,6 +13,10 @@ Sections commonly used: Features, Bug fixes, Other changes.
 
 ### Bug fixes
 
+- STARsolo `--soloCellFilter CellRanger2.2` (the default) and `EmptyDrops_CR`: the UMI threshold
+  of the simple cell calling is STAR's `round(nUMImax / maxMinRatio)`, at least 1; it was rounded
+  up, so a robust maximum of 11 UMIs, for one, called cells from 2 UMIs where STAR calls them
+  from 1.
 - A pair with one aligned mate is no longer reported as one unique location. Single-mate
   alignments now compete with pairs for the score range, the primary and `NH`, and pass the
   same `mappedFilter` and `--outFilterMultimapNmax` checks: a mate in a 3-copy repeat gets
