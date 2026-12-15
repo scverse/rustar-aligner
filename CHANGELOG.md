@@ -13,6 +13,15 @@ Sections commonly used: Features, Bug fixes, Other changes.
 
 ### Bug fixes
 
+- STARsolo `--soloMultiMappers` groups the genes of a multi-gene UMI as STAR
+  does (`UniqueAndMult-*.mtx` only). A UMI's gene-ambiguous reads count for
+  the genes they all map to, not for every gene any of them maps to, and a
+  UMI whose reads share no gene is not counted. With `--soloUMIfiltering`, a
+  UMI that the cell's unique-gene reads already use is not counted again
+  (for `MultiGeneUMI_CR`, the UMI after 1MM_CR correction). The unique counts
+  are added once to the multi part, which is summed in UMI order, with each
+  UMI's genes in the order of STAR's libstdc++ `unordered_map`
+  (`src/solo/libstdcxx_hash.rs`), as STAR writes it.
 - A pair with one aligned mate is no longer reported as one unique location. Single-mate
   alignments now compete with pairs for the score range, the primary and `NH`, and pass the
   same `mappedFilter` and `--outFilterMultimapNmax` checks: a mate in a 3-copy repeat gets

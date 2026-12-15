@@ -13,6 +13,7 @@ pub mod cell_reads;
 pub mod count;
 pub mod gene;
 pub mod libcxx_rng;
+pub mod libstdcxx_hash;
 pub mod sgt;
 pub mod smartseq;
 pub mod transcript3p;
