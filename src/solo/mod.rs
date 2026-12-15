@@ -1469,6 +1469,37 @@ pub fn pair_alignment(m1: &Transcript, m2: &Transcript) -> Transcript {
     }
 }
 
+/// A paired-end read's alignments as STAR holds them, in `results` order: a mate
+/// pair is one alignment (one `Transcript`, both mates' blocks, see
+/// [`pair_alignment`]), so the Gene feature asks one transcript to contain the
+/// pair. A single mate keeps its blocks, on the strand of STAR's read
+/// (`mate1 ++ rc(mate2)`): mate 2's own strand flipped
+/// (`ReadAlign_outputTranscriptSAM.cpp:112-118`).
+pub fn result_alignments(
+    results: &[crate::align::read_align::PairedAlignmentResult],
+) -> Vec<Transcript> {
+    use crate::align::read_align::PairedAlignmentResult;
+    results
+        .iter()
+        .map(|r| match r {
+            PairedAlignmentResult::BothMapped(pa) => {
+                pair_alignment(&pa.mate1_transcript, &pa.mate2_transcript)
+            }
+            PairedAlignmentResult::HalfMapped {
+                mapped_transcript,
+                mate1_is_mapped,
+            } => Transcript {
+                is_reverse: if *mate1_is_mapped {
+                    mapped_transcript.is_reverse
+                } else {
+                    !mapped_transcript.is_reverse
+                },
+                ..mapped_transcript.clone()
+            },
+        })
+        .collect()
+}
+
 /// The `sF` tag of one alignment (`ReadAlign_alignBAM.cpp:444-452`): the
 /// read's `(ovType, number of genes)`, or `(-1, -1)` for an alignment with no
 /// gene of its own when `ovType` is a sense type (exonic, exonic50p,
@@ -2228,34 +2259,25 @@ impl SoloContext {
     }
 
     /// Process one 5' paired-end solo read (`--soloBarcodeMate 1`): the barcode is
-    /// from mate 1, and both mates align as a pair. Genes are assigned from the
-    /// union of both mates evaluated against the pair's (mate 1's) transcription
-    /// strand — matching STAR's PE quantification (cf. [`crate::quant`]'s
-    /// `count_pe_read`). Each aligned pair counts as one locus.
+    /// from mate 1. Genes are assigned from the union of both mates evaluated
+    /// against the pair's (mate 1's) transcription strand — matching STAR's PE
+    /// quantification (cf. [`crate::quant`]'s `count_pe_read`). Each alignment
+    /// counts as one locus.
     ///
     /// `results` are the read's alignments, pairs and single mates (>1 ⇒
-    /// multimapper). `junctions` are the pair's crossed junctions.
+    /// multimapper). `junctions` are the junctions of its one alignment.
     pub fn process_read_pe(
         &self,
         results: &[crate::align::read_align::PairedAlignmentResult],
         barcode: Result<&CellBarcode, BarcodeMiss>,
         junctions: &[(u64, u64)],
     ) -> SoloReadOutcome {
-        // A mate pair is one alignment in STAR (one `Transcript`, both mates'
-        // blocks), so the Gene feature asks one transcript to contain the pair.
-        use crate::align::read_align::PairedAlignmentResult;
-        let alns: Vec<Transcript> = results
-            .iter()
-            .map(|r| match r {
-                PairedAlignmentResult::BothMapped(pa) => {
-                    pair_alignment(&pa.mate1_transcript, &pa.mate2_transcript)
-                }
-                PairedAlignmentResult::HalfMapped {
-                    mapped_transcript, ..
-                } => mapped_transcript.clone(),
-            })
-            .collect();
-        self.process_read(&alns, results.len(), barcode, junctions)
+        self.process_read(
+            &result_alignments(results),
+            results.len(),
+            barcode,
+            junctions,
+        )
     }
 }
 
