@@ -537,6 +537,29 @@ impl SamWriter {
         Ok(records)
     }
 
+    /// The alignment (index into `paired_alignments`) each record of
+    /// [`Self::build_paired_records`] belongs to, `None` for an unmapped mate's
+    /// record: the mapped records follow the output order, two for a pair and
+    /// one for a single mate.
+    pub fn paired_record_owners(
+        records: &[RecordBuf],
+        paired_alignments: &[PairedAlignmentResult],
+    ) -> Vec<Option<usize>> {
+        let mut order: Vec<usize> = (0..paired_alignments.len()).collect();
+        order.sort_by_key(|&i| (paired_alignments[i].output_rank(), i));
+        let mut owners = order.into_iter().flat_map(|i| {
+            let n = match paired_alignments[i] {
+                PairedAlignmentResult::BothMapped(_) => 2,
+                PairedAlignmentResult::HalfMapped { .. } => 1,
+            };
+            std::iter::repeat_n(i, n)
+        });
+        records
+            .iter()
+            .map(|r| (!r.flags().is_unmapped()).then(|| owners.next()).flatten())
+            .collect()
+    }
+
     /// Build the SAM records of a single-mate alignment of a pair.
     ///
     /// Returns the mapped mate's record and the unmapped mate's. The caller sets
@@ -5171,6 +5194,76 @@ mod tests {
             1,
         )
         .unwrap()
+    }
+
+    /// A read with a pair and two single-mate alignments: each mapped record is
+    /// owned by its alignment, in output order, and the unmapped mate's record
+    /// (written last, under `Within`) by none.
+    #[test]
+    fn paired_record_owners_skip_the_unmapped_mate() {
+        use crate::align::read_align::PairedAlignment;
+        use crate::align::transcript::Exon;
+        use cigar::op::{Kind, Op};
+        let genome = make_test_genome();
+        let tr = |rank: u32, start: u64, is_reverse: bool| Transcript {
+            output_rank: rank,
+            chr_idx: 0,
+            genome_start: start,
+            genome_end: start + 4,
+            is_reverse,
+            exons: vec![Exon {
+                genome_start: start,
+                genome_end: start + 4,
+                read_start: 0,
+                read_end: 4,
+                i_frag: 0,
+            }],
+            cigar: vec![Op::new(Kind::Match, 4)],
+            score: 4,
+            n_mismatch: 0,
+            n_gap: 0,
+            n_junction: 0,
+            junction_motifs: vec![],
+            junction_annotated: vec![],
+            junction_strand: vec![],
+        };
+        let results = [
+            PairedAlignmentResult::HalfMapped {
+                mapped_transcript: tr(1, 0, false),
+                mate1_is_mapped: true,
+            },
+            PairedAlignmentResult::BothMapped(Box::new(PairedAlignment {
+                mate1_transcript: tr(0, 0, false),
+                mate2_transcript: tr(0, 4, true),
+                mate1_region: (0, 4),
+                mate2_region: (0, 4),
+                is_proper_pair: true,
+                insert_size: 8,
+                combined_wt_score: 8,
+                output_rank: 0,
+            })),
+            PairedAlignmentResult::HalfMapped {
+                mapped_transcript: tr(2, 4, true),
+                mate1_is_mapped: false,
+            },
+        ];
+        let params = Parameters::parse_from([
+            "rustar-aligner",
+            "--readFilesIn",
+            "r1.fq",
+            "r2.fq",
+            "--outSAMunmapped",
+            "Within",
+        ]);
+        let (seq, qual) = ([0, 1, 2, 3], [30; 4]);
+        let records = SamWriter::build_paired_records(
+            "read1", &seq, &qual, &seq, &qual, 0, 0, 0, 0, &results, &genome, &params, 3,
+        )
+        .unwrap();
+        assert_eq!(
+            SamWriter::paired_record_owners(&records, &results),
+            [Some(1), Some(1), Some(0), Some(2), None]
+        );
     }
 
     #[test]

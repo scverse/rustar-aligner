@@ -37,7 +37,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use noodles::sam::alignment::record::cigar::op::Kind;
 
-use crate::align::read_align::PairedAlignment;
+use crate::align::read_align::{PairedAlignment, PairedAlignmentResult};
 use crate::align::transcript::Transcript;
 use crate::error::Error;
 use crate::quant::transcriptome::{TrExon, TranscriptomeIndex};
@@ -478,19 +478,31 @@ pub fn tag_records_se(
     }
 }
 
-/// Add `sp:A:{S,U,A}` to paired-end records (mate 1 and mate 2 records per
-/// pair, in `pairs` order, as built by `SamWriter::build_paired_records`);
-/// both mates carry the fragment's status.
+/// Add `sp:A:{S,U,A}` to paired-end records; `owners` is each record's
+/// alignment in `results` (`SamWriter::paired_record_owners`). Both mates of
+/// a pair carry the fragment's status, a single mate its own, and an unmapped
+/// mate none.
 pub fn tag_records_pe(
     records: &mut [noodles::sam::alignment::RecordBuf],
-    pairs: &[PairedAlignment],
+    owners: &[Option<usize>],
+    results: &[PairedAlignmentResult],
     idx: &TranscriptomeIndex,
 ) {
-    for (recs, pair) in records.chunks_mut(2).zip(pairs) {
-        if let Some(st) = read_status(&AlignBlocks::from_pair(pair), idx) {
-            for rec in recs {
-                insert_sp(rec, st);
-            }
+    let status: Vec<Option<SpliceStatus>> = results
+        .iter()
+        .map(|r| {
+            let blocks = match r {
+                PairedAlignmentResult::BothMapped(pair) => AlignBlocks::from_pair(pair),
+                PairedAlignmentResult::HalfMapped {
+                    mapped_transcript, ..
+                } => AlignBlocks::from_transcript(mapped_transcript),
+            };
+            read_status(&blocks, idx)
+        })
+        .collect();
+    for (rec, owner) in records.iter_mut().zip(owners) {
+        if let Some(st) = owner.and_then(|i| status[i]) {
+            insert_sp(rec, st);
         }
     }
 }
@@ -589,20 +601,30 @@ impl SplicingCounts {
         }
     }
 
-    /// Count a read pair, with GeneCounts' rules (`GeneCounts::count_pe_read`:
-    /// half-mapped pairs count as unmapped).
-    pub fn count_pe_read(
-        &self,
-        both_mapped: &[&PairedAlignment],
-        n_alignments: usize,
-        idx: &TranscriptomeIndex,
-    ) {
-        if n_alignments > 1 {
-            self.n_multimapping.fetch_add(1, Ordering::Relaxed);
-        } else if both_mapped.is_empty() {
-            self.n_unmapped.fetch_add(1, Ordering::Relaxed);
-        } else {
-            self.record(&classify_read(&AlignBlocks::from_pair(both_mapped[0]), idx));
+    /// Count a read pair, with GeneCounts' rules (`GeneCounts::count_pe_read`):
+    /// its one alignment, a single mate included, on the strand of STAR's read.
+    pub fn count_pe_read(&self, results: &[PairedAlignmentResult], idx: &TranscriptomeIndex) {
+        match results {
+            [] => {
+                self.n_unmapped.fetch_add(1, Ordering::Relaxed);
+            }
+            [PairedAlignmentResult::BothMapped(pair)] => {
+                self.record(&classify_read(&AlignBlocks::from_pair(pair), idx));
+            }
+            [
+                PairedAlignmentResult::HalfMapped {
+                    mapped_transcript,
+                    mate1_is_mapped,
+                },
+            ] => {
+                // A lone mate 2 reads the reverse of its own strand.
+                let mut blocks = AlignBlocks::from_transcript(mapped_transcript);
+                blocks.is_reverse ^= !mate1_is_mapped;
+                self.record(&classify_read(&blocks, idx));
+            }
+            _ => {
+                self.n_multimapping.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 
@@ -1131,6 +1153,26 @@ mod tests {
     }
 
     #[test]
+    fn single_mate_pair_counts_on_the_read_strand() {
+        // A lone mate 2 on the - strand is a + read, sense for G1.
+        let g = genome();
+        let idx = index();
+        let counts = SplicingCounts::new(idx.gene_ids.len());
+        counts.count_pe_read(
+            &[PairedAlignmentResult::HalfMapped {
+                mapped_transcript: aln(&g, 0, &[(2050, 2100)], true),
+                mate1_is_mapped: false,
+            }],
+            &idx,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let tab = dir.path().join("t.tab");
+        counts.write_table(&tab, &idx).unwrap();
+        let tab = std::fs::read_to_string(tab).unwrap();
+        assert_eq!(tab.lines().nth(1).unwrap(), "G1\t1\t0\t0\t1\t0\t0\t0\t0\t0");
+    }
+
+    #[test]
     fn read_status_ignores_gene_boundaries() {
         let g = genome();
         let idx = index();
@@ -1183,12 +1225,25 @@ mod tests {
             output_rank: 0,
         };
         let mut recs = vec![noodles::sam::alignment::RecordBuf::default(); 2];
-        tag_records_pe(&mut recs, &[pair], &idx);
+        let results = [PairedAlignmentResult::BothMapped(Box::new(pair))];
+        tag_records_pe(&mut recs, &[Some(0), Some(0)], &results, &idx);
         for r in &recs {
             assert_eq!(
                 r.data().get(&Tag::new(b's', b'p')),
                 Some(&Value::Character(b'S'))
             );
         }
+        // A single mate carries its own status, the unmapped mate none.
+        let results = [PairedAlignmentResult::HalfMapped {
+            mapped_transcript: aln(&g, 0, &[(1955, 1990)], true),
+            mate1_is_mapped: false,
+        }];
+        let mut recs = vec![noodles::sam::alignment::RecordBuf::default(); 2];
+        tag_records_pe(&mut recs, &[Some(0), None], &results, &idx);
+        assert_eq!(
+            recs[0].data().get(&Tag::new(b's', b'p')),
+            Some(&Value::Character(b'U'))
+        );
+        assert_eq!(recs[1].data().get(&Tag::new(b's', b'p')), None);
     }
 }

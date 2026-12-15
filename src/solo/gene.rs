@@ -941,6 +941,17 @@ mod tests {
         let pair = crate::solo::pair_alignment(&m1, &o2);
         let sets = classify_align(std::slice::from_ref(&pair), &model, SoloStrand::Forward);
         assert_eq!(sets.per_align, vec![Vec::<u32>::new()]);
+
+        // A single mate 2 on G1's strand is antisense, as STAR's read is
+        // `mate1 ++ rc(mate2)`; a single mate 1 there is sense.
+        use crate::align::read_align::PairedAlignmentResult;
+        let single = |mate1_is_mapped| PairedAlignmentResult::HalfMapped {
+            mapped_transcript: m1.clone(),
+            mate1_is_mapped,
+        };
+        let alns = crate::solo::result_alignments(&[single(true), single(false)]);
+        let sets = classify_align(&alns, &model, SoloStrand::Forward);
+        assert_eq!(sets.per_align, vec![vec![0], vec![]]);
     }
 
     /// Velocyto's per-read transcript types: only transcripts on the strand

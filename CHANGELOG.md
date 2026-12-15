@@ -28,6 +28,33 @@ Sections commonly used: Features, Bug fixes, Other changes.
   `NH:3 MAPQ:1` on all 3 copies. The unmapped mate's record is written only under
   `--outSAMunmapped Within`, after the read's alignments; `Within KeepPairs` writes one after
   each single-mate alignment. `NH` of a pair also counts alignments past `--outSAMmultNmax`.
+- A read of a pair with a single-mate alignment gets its tags like any other read (the
+  "single-mate" residual of DIVERGENCE.md §5). Its mapped records carry WASP
+  `vW`/`vA`/`vG`, `--outSAMsplicingStatus` `sp` and STARsolo `GX`/`GN`/`gx`/`gn`/`sF`; the
+  unmapped mate's record carries none, as in STAR. Checked against STAR 2.7.11b on 50k
+  C. elegans pairs, 8k of them with single-mate alignments: the WASP tags and the solo gene
+  tags and counts (`Gene` and `GeneFull`, `--soloBarcodeMate 1`) now match. Found on the
+  way, and fixed with it:
+  - WASP `vA`/`vG` list a reverse pair's left mate (mate 2) first, as STAR does; `vW` tries
+    the allele combinations in STAR's order, which decides between codes 4, 5 and 6; and
+    `vA`/`vG` are written on every alignment of a multimapper that overlaps a variant, also
+    when its primary does not. These changed ordinary pairs too, and the last two
+    single-end reads.
+  - STARsolo classifies a mate-2-only alignment on the strand of STAR's read, the reverse of
+    mate 2's own strand, for its gene tags and its counts.
+- STARsolo with the barcode read in mate 1 (`--soloBarcodeMate 1`, `--clip5pNbases`): the
+  records of an unmapped pair under `--outSAMunmapped Within` keep mate 1's clipped barcode
+  bases in SEQ and QUAL, as STAR writes the reads as they were read. 79 records of 50k
+  C. elegans pairs lacked them.
+- `--quantMode GeneCounts`, paired-end: a read whose one alignment is a single mate is
+  counted on that mate's genes, on the strand of STAR's read (a lone mate 2 counts on the
+  reverse of its own strand), instead of under `N_unmapped`. On 50k C. elegans pairs,
+  `N_unmapped` was 5938 where STAR has 79, and 329 gene lines differed.
+- STARsolo `--soloFeatures SJ`, paired-end: the junctions of a read whose one alignment is a
+  single mate are counted, as in STAR; only a pair with both mates was.
+- `--quantGeneSplicing Yes` (`ReadsPerGeneSplicing.out.tab`, a rustar-aligner extension) follows
+  `GeneCounts` for a pair whose one alignment is a single mate: it is classified from that
+  mate, on the strand of STAR's read, instead of counted as unmapped.
 - The four alignment residuals of DIVERGENCE.md §5 are fixed. On the parity
   suite's yeast (10k and 100k, SE and PE, chimeric, `--outSAMunmapped
   Within`), human chr21 (SE, PE) and fusion runs, alignments, `SJ.out.tab`

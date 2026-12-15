@@ -10,10 +10,12 @@
 //! get no `vW` tag (code `-1`).
 //!
 //! Covers **single-end** ([`annotate_records_se`]) and **paired-end**
-//! ([`annotate_records_pe`]). For a pair, variants overlapping mate1 and mate2
-//! are walked in mate1-then-mate2 order (STAR's combined `mate1 ++ rc(mate2)`
+//! ([`annotate_records_pe`]). For a pair, variants overlapping the left mate
+//! then the right one are walked (STAR's combined `mate1 ++ rc(mate2)`
 //! transcript frame), a single `vW` code is computed by re-mapping the whole
 //! pair with each allele combination, and both mate records share `vW`/`vA`/`vG`.
+//! A single-mate alignment of a pair is tagged the same way from its one mate,
+//! and the unmapped mate's record gets no tag.
 //!
 //! Everything works in rustar-aligner's base-code space (`A=0,C=1,G=2,T=3,N=4`),
 //! and variant/read overlap is computed by walking the transcript CIGAR in
@@ -28,9 +30,7 @@ use noodles::sam::alignment::record_buf::RecordBuf;
 use noodles::sam::alignment::record_buf::data::field::Value;
 use noodles::sam::alignment::record_buf::data::field::value::Array;
 
-use crate::align::read_align::{
-    PairedAlignment, PairedAlignmentResult, align_paired_read, align_read,
-};
+use crate::align::read_align::{PairedAlignmentResult, align_paired_read, align_read};
 use crate::align::transcript::Transcript;
 use crate::error::Error;
 use crate::index::GenomeIndex;
@@ -243,9 +243,7 @@ pub fn wasp_type(
     let n = vars.len();
     // All 2^n allele combinations of {1, 2}.
     for mask in 0..(1u32 << n) {
-        let combo: Vec<u8> = (0..n)
-            .map(|i| if mask & (1 << i) != 0 { 2 } else { 1 })
-            .collect();
+        let combo = allele_combo(mask, n);
         if combo == actual {
             continue;
         }
@@ -291,9 +289,17 @@ pub fn wasp_remap_params(params: &Parameters) -> Parameters {
 }
 
 /// Insert `vW`/`vA`/`vG` tags on a record, gated on the requested attributes.
-fn insert_wasp_tags(record: &mut RecordBuf, vw: i32, vg: &[i32], va: &[u8], attrs: SamAttributes) {
+fn insert_wasp_tags(
+    record: &mut RecordBuf,
+    vw: Option<i32>,
+    vg: &[i32],
+    va: &[u8],
+    attrs: SamAttributes,
+) {
     let data = record.data_mut();
-    if attrs.contains(SamAttributes::VW) {
+    if let Some(vw) = vw
+        && attrs.contains(SamAttributes::VW)
+    {
         data.insert(Tag::new(b'v', b'W'), Value::from(vw));
     }
     if attrs.contains(SamAttributes::VA) && !va.is_empty() {
@@ -333,9 +339,11 @@ impl WaspContext {
 }
 
 /// Compute WASP tags for a single-end read and stamp them onto its already-built
-/// SAM records. `records[i]` corresponds to `transcripts[i]`. A uniquely-mapped read
-/// is re-mapped (computing `vW`); a multi-mapped read overlapping variants gets
-/// `vW:i:2`. Reads overlapping no variant are left untagged.
+/// SAM records, which follow the output order (`output_rank`). As STAR
+/// (`ReadAlign_alignBAM.cpp:347-366`): `vW` is the read's, keyed off its
+/// primary `transcripts[0]` (`trBest`, `ReadAlign_waspMap.cpp`): re-mapped when
+/// unique, `2` for a multimapper, none when the primary overlaps no variant;
+/// `vG`/`vA` are each alignment's own, whenever it overlaps a variant.
 pub fn annotate_records_se(
     records: &mut [RecordBuf],
     transcripts: &[Transcript],
@@ -346,159 +354,175 @@ pub fn annotate_records_se(
     attrs: SamAttributes,
 ) -> Result<(), Error> {
     let snps = &ctx.snps;
-    if transcripts.len() == 1 {
-        let tr = &transcripts[0];
-        let vw = wasp_type(index, snps, read_codes, read_name, tr, 1, &ctx.remap_params)?;
-        if vw != -1 {
-            let chr_start = index.genome.chr_start[tr.chr_idx];
-            let (vg, va) = wasp_variants(chr_start, snps, read_codes, tr);
-            if let Some(rec) = records.get_mut(0) {
-                insert_wasp_tags(rec, vw, &vg, &va, attrs);
-            }
-        }
-    } else {
-        // STAR keys waspType off the PRIMARY alignment (trBest = transcripts[0],
-        // ReadAlign_waspMap.cpp): a multimapper whose primary overlaps ≥1 variant
-        // gets waspType=2 stamped on ALL of its records; if the primary overlaps no
-        // variant, no record gets vW (even if a secondary locus does). vG/vA stay
-        // per-record (STAR runs variationAdjust per output alignment).
-        let primary = &transcripts[0];
-        let p_chr_start = index.genome.chr_start[primary.chr_idx];
-        let (p_vg, _) = wasp_variants(p_chr_start, snps, read_codes, primary);
-        if !p_vg.is_empty() {
-            for (rec, tr) in records.iter_mut().zip(transcripts.iter()) {
-                let chr_start = index.genome.chr_start[tr.chr_idx];
-                let (vg, va) = wasp_variants(chr_start, snps, read_codes, tr);
-                insert_wasp_tags(rec, 2, &vg, &va, attrs);
-            }
-        }
+    let Some(primary) = transcripts.first() else {
+        return Ok(());
+    };
+    let vw = wasp_type(
+        index,
+        snps,
+        read_codes,
+        read_name,
+        primary,
+        transcripts.len(),
+        &ctx.remap_params,
+    )?;
+    let vw = (vw != -1).then_some(vw);
+    let mut order: Vec<usize> = (0..transcripts.len()).collect();
+    order.sort_by_key(|&i| (transcripts[i].output_rank, i));
+    for (rec, i) in records.iter_mut().zip(order) {
+        let tr = &transcripts[i];
+        let (vg, va) = wasp_variants(index.genome.chr_start[tr.chr_idx], snps, read_codes, tr);
+        insert_wasp_tags(rec, vw, &vg, &va, attrs);
     }
     Ok(())
 }
 
-/// STAR `Transcript::variationAdjust` for a paired-end alignment: the combined
-/// `vG`/`vA` tag values from variants overlapping mate1 then mate2 (STAR's
-/// `mate1 ++ rc(mate2)` combined-transcript order). Both mate records share this
-/// array. `chr_start1`/`chr_start2` are the mates' chromosome genome offsets;
-/// `m1_codes`/`m2_codes` are the forward mate reads (base codes).
-#[allow(clippy::too_many_arguments)]
-pub fn wasp_variants_pe(
-    chr_start1: u64,
-    chr_start2: u64,
-    snps: &[Snp],
-    m1_codes: &[u8],
-    m2_codes: &[u8],
-    tr1: &Transcript,
-    tr2: &Transcript,
-) -> (Vec<i32>, Vec<u8>) {
-    let mut vg = Vec::new();
-    let mut va = Vec::new();
-    for (chr_start, codes, tr) in [(chr_start1, m1_codes, tr1), (chr_start2, m2_codes, tr2)] {
-        let sam_codes = if tr.is_reverse {
-            rc_codes(codes)
-        } else {
-            codes.to_vec()
-        };
-        for (isnp, _rp, allele) in variation_overlap(snps, &sam_codes, tr) {
-            vg.push((snps[isnp].loci - chr_start) as i32);
-            va.push(allele);
+/// The mapped mates of a paired-end alignment, `[mate1, mate2]`: both for a
+/// pair, one for a single-mate alignment.
+fn result_mates(r: &PairedAlignmentResult) -> [Option<&Transcript>; 2] {
+    match r {
+        PairedAlignmentResult::BothMapped(pa) => {
+            [Some(&pa.mate1_transcript), Some(&pa.mate2_transcript)]
         }
+        PairedAlignmentResult::HalfMapped {
+            mapped_transcript,
+            mate1_is_mapped: true,
+        } => [Some(mapped_transcript), None],
+        PairedAlignmentResult::HalfMapped {
+            mapped_transcript, ..
+        } => [None, Some(mapped_transcript)],
     }
-    (vg, va)
 }
 
-/// STAR `waspMap` (paired-end): the `vW` code for a pair, or `-1` for no `vW` tag
-/// (neither mate overlaps a variant). Codes match [`wasp_type`]: `1` passed, `2`
-/// pair multimaps, `3` a variant base is `N`, `4` a re-map is not both-mapped,
-/// `5` a re-map multimaps, `6` a re-map lands elsewhere, `7` too many variants.
-/// Each allele combination is applied per mate in its SAM frame, mapped back to
-/// forward mates, and re-mapped as a pair with the WASP-relaxed [`remap_params`].
-#[allow(clippy::too_many_arguments)]
+/// A mate read in its alignment's SAM frame (reverse-complemented on the reverse
+/// strand); an unmapped mate is left as read.
+fn mate_sam_codes(codes: &[u8], tr: Option<&Transcript>) -> Vec<u8> {
+    if tr.is_some_and(|t| t.is_reverse) {
+        rc_codes(codes)
+    } else {
+        codes.to_vec()
+    }
+}
+
+/// The variants a paired-end alignment overlaps, `(mate, (snp, read position,
+/// allele))`, in STAR's combined-transcript order: the left mate first (mate 1
+/// on the forward strand, mate 2 on the reverse: STAR's read is
+/// `mate1 ++ rc(mate2)`, reverse-complemented with the alignment), each mate in
+/// genome order. Also returns the mates in their SAM frame.
+type PeVariant = (usize, (usize, usize, u8));
+fn pe_variants(
+    snps: &[Snp],
+    codes: [&[u8]; 2],
+    mates: [Option<&Transcript>; 2],
+) -> ([Vec<u8>; 2], Vec<PeVariant>) {
+    let sam = [0, 1].map(|m| mate_sam_codes(codes[m], mates[m]));
+    let order = if mates[0].is_some_and(|t| t.is_reverse) {
+        [1, 0]
+    } else {
+        [0, 1]
+    };
+    let mut vars = Vec::new();
+    for m in order {
+        if let Some(tr) = mates[m] {
+            vars.extend(
+                variation_overlap(snps, &sam[m], tr)
+                    .into_iter()
+                    .map(|v| (m, v)),
+            );
+        }
+    }
+    (sam, vars)
+}
+
+/// STAR's allele combinations (`ReadAlign_waspMap.cpp:44-55`) in its order: the
+/// first variant varies slowest.
+fn allele_combo(mask: u32, n: usize) -> Vec<u8> {
+    (0..n)
+        .map(|i| if mask & (1 << (n - 1 - i)) != 0 { 2 } else { 1 })
+        .collect()
+}
+
+/// STAR `Transcript::variationAdjust` for a paired-end alignment: the `vG`/`vA`
+/// tag values, in [`pe_variants`] order, of a pair or of the one mapped mate of
+/// a single-mate alignment. Both mate records of a pair share this array.
+/// `codes` are the forward mate reads (base codes).
+pub fn wasp_variants_pe(
+    chr_start: &[u64],
+    snps: &[Snp],
+    codes: [&[u8]; 2],
+    mates: [Option<&Transcript>; 2],
+) -> (Vec<i32>, Vec<u8>) {
+    let (_, vars) = pe_variants(snps, codes, mates);
+    vars.iter()
+        .map(|&(m, (isnp, _, allele))| {
+            let chr_idx = mates[m].map_or(0, |t| t.chr_idx);
+            ((snps[isnp].loci - chr_start[chr_idx]) as i32, allele)
+        })
+        .unzip()
+}
+
+/// STAR `waspMap` (paired-end, `ReadAlign_waspMap.cpp`): the `vW` code of the
+/// read's primary alignment `mates` (a pair or a single mate), or `-1` for no
+/// `vW` tag (it overlaps no variant). Codes match [`wasp_type`]: `1` passed,
+/// `2` the read multimaps, `3` a variant base is `N`, `4` a re-map is unmapped,
+/// `5` a re-map multimaps, `6` a re-map is not the same alignment (another
+/// locus, or a pair where there was one mate or the reverse), `7` too many
+/// variants. Each allele combination is applied per mapped mate in its SAM
+/// frame, mapped back to forward mates, and the whole read is re-mapped as a
+/// pair with the WASP-relaxed [`remap_params`].
 pub fn wasp_type_pe(
     index: &GenomeIndex,
     snps: &[Snp],
-    m1_codes: &[u8],
-    m2_codes: &[u8],
+    codes: [&[u8]; 2],
     read_name: &str,
-    tr1: &Transcript,
-    tr2: &Transcript,
+    mates: [Option<&Transcript>; 2],
     n_tr: usize,
     remap_params: &Parameters,
 ) -> Result<i32, Error> {
-    let sam1 = if tr1.is_reverse {
-        rc_codes(m1_codes)
-    } else {
-        m1_codes.to_vec()
-    };
-    let sam2 = if tr2.is_reverse {
-        rc_codes(m2_codes)
-    } else {
-        m2_codes.to_vec()
-    };
-    let vars1 = variation_overlap(snps, &sam1, tr1);
-    let vars2 = variation_overlap(snps, &sam2, tr2);
-    if vars1.is_empty() && vars2.is_empty() {
+    let (sam, vars) = pe_variants(snps, codes, mates);
+    let n = vars.len();
+    if n == 0 {
         return Ok(-1);
     }
     if n_tr > 1 {
         return Ok(2);
     }
-    let n1 = vars1.len();
-    let n = n1 + vars2.len();
     if n > 10 {
         return Ok(7);
     }
-    if vars1
-        .iter()
-        .chain(vars2.iter())
-        .any(|&(_, _, allele)| allele > 3)
-    {
+    if vars.iter().any(|&(_, (_, _, allele))| allele > 3) {
         return Ok(3);
     }
 
-    // Combined actual alleles, mate1 then mate2 (matches STAR's combined read).
-    let actual: Vec<u8> = vars1
-        .iter()
-        .chain(vars2.iter())
-        .map(|&(_, _, a)| a)
-        .collect();
+    let actual: Vec<u8> = vars.iter().map(|&(_, (_, _, a))| a).collect();
     for mask in 0..(1u32 << n) {
-        let combo: Vec<u8> = (0..n)
-            .map(|i| if mask & (1 << i) != 0 { 2 } else { 1 })
-            .collect();
+        let combo = allele_combo(mask, n);
         if combo == actual {
             continue;
         }
-        // Flip each variant's base to the combination's allele in each mate's SAM
-        // frame, then map back to the forward mate reads.
-        let mut mod1 = sam1.clone();
-        for (iv, &(isnp, read_pos, _)) in vars1.iter().enumerate() {
-            mod1[read_pos] = snps[isnp].nt[combo[iv] as usize];
+        let mut modified = sam.clone();
+        for (&(m, (isnp, read_pos, _)), &allele) in vars.iter().zip(&combo) {
+            modified[m][read_pos] = snps[isnp].nt[allele as usize];
         }
-        let mut mod2 = sam2.clone();
-        for (iv, &(isnp, read_pos, _)) in vars2.iter().enumerate() {
-            mod2[read_pos] = snps[isnp].nt[combo[n1 + iv] as usize];
-        }
-        let remap1 = if tr1.is_reverse {
-            rc_codes(&mod1)
-        } else {
-            mod1
-        };
-        let remap2 = if tr2.is_reverse {
-            rc_codes(&mod2)
-        } else {
-            mod2
-        };
+        let remap = [0, 1].map(|m| mate_sam_codes(&modified[m], mates[m]));
 
         let (results, _chim, _n_for_mapq, _reason, _best) =
-            align_paired_read(&remap1, &remap2, read_name, index, remap_params)?;
-        let Some(PairedAlignmentResult::BothMapped(pa)) = results.first() else {
-            return Ok(4); // re-map unmapped / half-mapped / too-many-loci
+            align_paired_read(&remap[0], &remap[1], read_name, index, remap_params)?;
+        let Some(first) = results.first() else {
+            return Ok(4); // re-map unmapped / too-many-loci
         };
         if results.len() > 1 {
             return Ok(5);
         }
-        if !same_exons(&pa.mate1_transcript, tr1) || !same_exons(&pa.mate2_transcript, tr2) {
+        let same = result_mates(first)
+            .into_iter()
+            .zip(mates)
+            .all(|(got, want)| match (got, want) {
+                (Some(a), Some(b)) => same_exons(a, b),
+                (None, None) => true,
+                _ => false,
+            });
+        if !same {
             return Ok(6);
         }
     }
@@ -506,16 +530,17 @@ pub fn wasp_type_pe(
 }
 
 /// Compute WASP tags for a paired-end read and stamp them onto its already-built
-/// SAM records. `records` is `[mate1, mate2, mate1, mate2, ...]` (two per pair, as
-/// [`crate::io::sam::SamWriter::build_paired_records`] emits); `paired[i]`
-/// corresponds to `records[2i]`/`records[2i+1]`. A uniquely-mapped pair is
-/// re-mapped (computing a single `vW` shared by both mate lines); a multi-mapped
-/// pair overlapping variants gets `vW:i:2`. Pairs overlapping no variant are left
-/// untagged.
+/// SAM records; `owners` is each record's alignment in `results`
+/// ([`crate::io::sam::SamWriter::paired_record_owners`]), `None` for an unmapped
+/// mate, which gets no tag (`ReadAlign_alignBAM.cpp:155-183`). As STAR: `vW` is
+/// the read's, from its primary `results[0]` (`trBest`), on every mapped record;
+/// `vG`/`vA` are each alignment's own, on both mates of a pair, whenever it
+/// overlaps a variant (`ReadAlign_alignBAM.cpp:347-366`).
 #[allow(clippy::too_many_arguments)]
 pub fn annotate_records_pe(
     records: &mut [RecordBuf],
-    paired: &[PairedAlignment],
+    owners: &[Option<usize>],
+    results: &[PairedAlignmentResult],
     m1_codes: &[u8],
     m2_codes: &[u8],
     read_name: &str,
@@ -523,52 +548,28 @@ pub fn annotate_records_pe(
     ctx: &WaspContext,
     attrs: SamAttributes,
 ) -> Result<(), Error> {
-    let snps = &ctx.snps;
-    if paired.len() == 1 {
-        let pa = &paired[0];
-        let (tr1, tr2) = (&pa.mate1_transcript, &pa.mate2_transcript);
-        let vw = wasp_type_pe(
-            index,
-            snps,
-            m1_codes,
-            m2_codes,
-            read_name,
-            tr1,
-            tr2,
-            1,
-            &ctx.remap_params,
-        )?;
-        if vw != -1 {
-            let cs1 = index.genome.chr_start[tr1.chr_idx];
-            let cs2 = index.genome.chr_start[tr2.chr_idx];
-            let (vg, va) = wasp_variants_pe(cs1, cs2, snps, m1_codes, m2_codes, tr1, tr2);
-            for rec in records.iter_mut().take(2) {
-                insert_wasp_tags(rec, vw, &vg, &va, attrs);
-            }
-        }
-    } else {
-        // Key waspType off the PRIMARY pair (paired[0], = STAR trBest): a multimapping
-        // pair whose primary overlaps ≥1 variant gets vW:2 on ALL records; none if the
-        // primary overlaps no variant. vG/vA stay per-pair.
-        let primary = &paired[0];
-        let (p1, p2) = (&primary.mate1_transcript, &primary.mate2_transcript);
-        let (pcs1, pcs2) = (
-            index.genome.chr_start[p1.chr_idx],
-            index.genome.chr_start[p2.chr_idx],
-        );
-        let (p_vg, _) = wasp_variants_pe(pcs1, pcs2, snps, m1_codes, m2_codes, p1, p2);
-        if !p_vg.is_empty() {
-            for (i, pa) in paired.iter().enumerate() {
-                let (tr1, tr2) = (&pa.mate1_transcript, &pa.mate2_transcript);
-                let cs1 = index.genome.chr_start[tr1.chr_idx];
-                let cs2 = index.genome.chr_start[tr2.chr_idx];
-                let (vg, va) = wasp_variants_pe(cs1, cs2, snps, m1_codes, m2_codes, tr1, tr2);
-                for k in 0..2 {
-                    if let Some(rec) = records.get_mut(2 * i + k) {
-                        insert_wasp_tags(rec, 2, &vg, &va, attrs);
-                    }
-                }
-            }
+    let codes = [m1_codes, m2_codes];
+    let chr_start = &index.genome.chr_start;
+    let vars: Vec<(Vec<i32>, Vec<u8>)> = results
+        .iter()
+        .map(|r| wasp_variants_pe(chr_start, &ctx.snps, codes, result_mates(r)))
+        .collect();
+    let Some(primary) = results.first() else {
+        return Ok(());
+    };
+    let vw = wasp_type_pe(
+        index,
+        &ctx.snps,
+        codes,
+        read_name,
+        result_mates(primary),
+        results.len(),
+        &ctx.remap_params,
+    )?;
+    let vw = (vw != -1).then_some(vw);
+    for (rec, owner) in records.iter_mut().zip(owners) {
+        if let Some(i) = *owner {
+            insert_wasp_tags(rec, vw, &vars[i].0, &vars[i].1, attrs);
         }
     }
     Ok(())
@@ -716,7 +717,7 @@ mod tests {
         m1[10] = 2; // allele 2 at mate1 SNP
         let mut m2 = vec![0u8; 50];
         m2[10] = 2; // allele 2 at mate2 SNP
-        let (vg, va) = wasp_variants_pe(0, 0, &snps, &m1, &m2, &tr1, &tr2);
+        let (vg, va) = wasp_variants_pe(&[0], &snps, [&m1, &m2], [Some(&tr1), Some(&tr2)]);
         // mate1 variant first, then mate2 (STAR's mate1 ++ rc(mate2) order).
         assert_eq!(vg, vec![110, 310]);
         assert_eq!(va, vec![2, 2]);
@@ -737,8 +738,39 @@ mod tests {
         let mut sam2 = vec![0u8; 50];
         sam2[10] = 2;
         let m2 = rc_codes(&sam2);
-        let (vg, va) = wasp_variants_pe(0, 0, &snps, &m1, &m2, &tr1, &tr2);
+        let (vg, va) = wasp_variants_pe(&[0], &snps, [&m1, &m2], [Some(&tr1), Some(&tr2)]);
         assert_eq!(vg, vec![310]);
         assert_eq!(va, vec![2]);
+    }
+
+    /// A reverse pair (mate 1 reverse) lists its left mate, mate 2, first, and a
+    /// single-mate alignment its one mate (STAR's combined transcript).
+    #[test]
+    fn wasp_variants_pe_left_mate_first_and_single_mate() {
+        let snps = vec![
+            Snp {
+                loci: 110,
+                nt: [0, 0, 2],
+            },
+            Snp {
+                loci: 310,
+                nt: [0, 0, 2],
+            },
+        ];
+        let tr_left = tr_fwd_50m(100);
+        let mut tr_right = tr_fwd_50m(300);
+        tr_right.is_reverse = true;
+        let (m1, m2) = (vec![0u8; 50], vec![0u8; 50]);
+        let (vg, _) = wasp_variants_pe(&[0], &snps, [&m1, &m2], [Some(&tr_right), Some(&tr_left)]);
+        assert_eq!(vg, vec![110, 310]);
+        let (vg, va) = wasp_variants_pe(&[0], &snps, [&m1, &m2], [None, Some(&tr_left)]);
+        assert_eq!((vg, va), (vec![110], vec![1]));
+    }
+
+    /// STAR enumerates allele combinations with the first variant varying slowest.
+    #[test]
+    fn allele_combos_in_star_order() {
+        let combos: Vec<_> = (0..4).map(|m| allele_combo(m, 2)).collect();
+        assert_eq!(combos, [[1, 1], [1, 2], [2, 1], [2, 2]]);
     }
 }

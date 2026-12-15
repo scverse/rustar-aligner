@@ -2041,7 +2041,6 @@ fn record_single_stats(
 
 /// A pair's alignments by kind.
 struct PairOutcome<'a> {
-    has_half_mapped: bool,
     both_mapped: Vec<&'a crate::align::read_align::PairedAlignment>,
     is_unique: bool,
 }
@@ -2049,9 +2048,6 @@ struct PairOutcome<'a> {
 impl<'a> PairOutcome<'a> {
     fn new(results: &'a [crate::align::read_align::PairedAlignmentResult]) -> Self {
         use crate::align::read_align::PairedAlignmentResult;
-        let has_half_mapped = results
-            .iter()
-            .any(|r| matches!(r, PairedAlignmentResult::HalfMapped { .. }));
         let both_mapped: Vec<_> = results
             .iter()
             .filter_map(|r| match r {
@@ -2061,7 +2057,6 @@ impl<'a> PairOutcome<'a> {
             .collect();
         let is_unique = results.len() == 1;
         Self {
-            has_half_mapped,
             both_mapped,
             is_unique,
         }
@@ -2086,7 +2081,8 @@ fn record_pair_stats(
 }
 
 /// SAM records of a pair with at least one mapped mate; `annotate` adds what only
-/// its read loop knows (WASP and splicing tags, STARsolo gene tags).
+/// its read loop knows (WASP and splicing tags, STARsolo gene tags), given the
+/// alignment (index into `results`) of each record, `None` for an unmapped mate.
 #[allow(clippy::too_many_arguments)]
 fn build_aligned_pair_records(
     buffer: &mut crate::io::sam::BufferedSamRecords,
@@ -2094,16 +2090,14 @@ fn build_aligned_pair_records(
     mates: [&crate::io::fastq::EncodedRead; 2],
     clips: [[usize; 2]; 2],
     results: &[crate::align::read_align::PairedAlignmentResult],
-    outcome: &PairOutcome<'_>,
     genome: &crate::genome::Genome,
     params: &Parameters,
     n_for_mapq: usize,
     annotate: impl FnOnce(
-        &mut Vec<noodles::sam::alignment::record_buf::RecordBuf>,
-        &[crate::align::read_align::PairedAlignment],
+        &mut [noodles::sam::alignment::record_buf::RecordBuf],
+        &[Option<usize>],
     ) -> Result<(), error::Error>,
 ) -> Result<(), error::Error> {
-    use crate::align::read_align::PairedAlignment;
     use crate::io::sam::SamWriter;
     let [m1, m2] = mates;
     let [[m1_clip5p, m1_clip3p], [m2_clip5p, m2_clip3p]] = clips;
@@ -2122,13 +2116,8 @@ fn build_aligned_pair_records(
         params,
         n_for_mapq,
     )?;
-    // shortcut: a read with a single-mate alignment gets none of the `annotate`
-    // tags, upgrade when they take such a read.
-    if !outcome.has_half_mapped {
-        let paired_alns: Vec<PairedAlignment> =
-            outcome.both_mapped.iter().copied().cloned().collect();
-        annotate(&mut records, &paired_alns)?;
-    }
+    let owners = SamWriter::paired_record_owners(&records, results);
+    annotate(&mut records, &owners)?;
     for record in records {
         buffer.push(record);
     }
@@ -3302,25 +3291,18 @@ fn align_reads_solo_pe<W: AlignmentWriter + ?Sized>(
                                 pair.is_unique,
                             );
 
-                            // SJ feature: junctions crossed by the unique pair (both mates).
-                            let junctions: Vec<(u64, u64)> =
-                                if solo.sj_enabled && pair.both_mapped.len() == 1 && pair.is_unique
-                                {
-                                    let aln = pair.both_mapped[0];
-                                    let mut js = Vec::new();
-                                    for tr in [&aln.mate1_transcript, &aln.mate2_transcript] {
-                                        if tr.n_junction > 0 {
-                                            js.extend(
-                                                extract_junction_keys(tr, &index)
-                                                    .into_iter()
-                                                    .map(|k| (k.intron_start, k.intron_end)),
-                                            );
-                                        }
-                                    }
-                                    js
-                                } else {
-                                    Vec::new()
-                                };
+                            // SJ feature: junctions crossed by the read's one alignment, both
+                            // mates or a single one (`SoloReadFeature_record.cpp:128-145`).
+                            let junctions: Vec<(u64, u64)> = if solo.sj_enabled && pair.is_unique {
+                                pair_result_transcripts(&results)
+                                    .into_iter()
+                                    .filter(|tr| tr.n_junction > 0)
+                                    .flat_map(|tr| extract_junction_keys(tr, &index))
+                                    .map(|k| (k.intron_start, k.intron_end))
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
 
                             // Solo quantification: union both mates (strand from mate 1)
                             // for a both-mapped pair; the mapped mate for a single-mate
@@ -3358,12 +3340,14 @@ fn align_reads_solo_pe<W: AlignmentWriter + ?Sized>(
                                 results.is_empty(),
                                 results.len() <= max_multimaps,
                                 |buffer| {
+                                    // The mates as read, clips included: STAR writes
+                                    // `Read0`/`Qual0` (`ReadAlign_alignBAM.cpp:488-497`).
                                     for record in SamWriter::build_paired_unmapped_records(
                                         &out_read_name,
-                                        &m1_seq,
-                                        &m1_qual,
-                                        &m2_seq,
-                                        &m2_qual,
+                                        &pread.mate1.sequence,
+                                        &pread.mate1.quality,
+                                        &pread.mate2.sequence,
+                                        &pread.mate2.quality,
                                         params,
                                         unmapped_reason
                                             .unwrap_or(crate::stats::UnmappedReason::Other),
@@ -3382,34 +3366,29 @@ fn align_reads_solo_pe<W: AlignmentWriter + ?Sized>(
                                         [&pread.mate1, &pread.mate2],
                                         [[clip5p_m1, clip3p_m1], [clip5p_m2, clip3p_m2]],
                                         &results,
-                                        &pair,
                                         &index.genome,
                                         params,
                                         n_for_mapq,
-                                        |records, _| {
+                                        |records, owners| {
                                             // STARsolo gene tags: a pair is one alignment, so
-                                            // both mates carry the pair's tags; pairs in output
-                                            // order, as `build_paired_records` writes them.
+                                            // both mates carry the pair's tags; an unmapped
+                                            // mate carries none (`ReadAlign_alignBAM.cpp:155-183`).
                                             if solo_rules.tags.intersects(
                                                 crate::params::SamAttributes::SOLO_GENE_TAGS,
                                             ) {
-                                                let alns: Vec<_> = pair
-                                                    .both_mapped
-                                                    .iter()
-                                                    .map(|pa| {
-                                                        crate::solo::pair_alignment(
-                                                            &pa.mate1_transcript,
-                                                            &pa.mate2_transcript,
-                                                        )
-                                                    })
-                                                    .collect();
-                                                add_gene_tags_in_output_order(
-                                                    records,
-                                                    solo.gene_tag_values(&alns),
-                                                    |i| pair.both_mapped[i].output_rank,
-                                                    2,
-                                                    solo_rules.tags,
+                                                let tags = solo.gene_tag_values(
+                                                    &crate::solo::result_alignments(&results),
                                                 );
+                                                for (rec, owner) in records.iter_mut().zip(owners) {
+                                                    if let Some(i) = *owner {
+                                                        crate::io::sam::add_align_gene_tags(
+                                                            std::slice::from_mut(rec),
+                                                            std::slice::from_ref(&tags[i]),
+                                                            1,
+                                                            solo_rules.tags,
+                                                        );
+                                                    }
+                                                }
                                             }
                                             Ok(())
                                         },
@@ -3632,7 +3611,7 @@ fn align_reads_paired_end<W: AlignmentWriter + ?Sized>(
                         stats.record_alignment(0, max_multimaps);
                         stats.record_unmapped_reason(crate::stats::UnmappedReason::Other);
                         if let Some(ref q) = quant {
-                            q.count_pe_read(&[], 0);
+                            q.count_pe_read(&[], &[]);
                         }
                         if rules.output_unmapped {
                             // Full original mates for unmapped pairs (STAR convention).
@@ -3778,7 +3757,7 @@ fn align_reads_paired_end<W: AlignmentWriter + ?Sized>(
 
                     // Gene-level quantification (lock-free atomic counts)
                     if let Some(ref q) = quant {
-                        q.count_pe_read(&pair.both_mapped, results.len());
+                        q.count_pe_read(&pair.both_mapped, &results);
                     }
 
                     // Record junction statistics
@@ -3815,17 +3794,17 @@ fn align_reads_paired_end<W: AlignmentWriter + ?Sized>(
                                 [&paired_read.mate1, &paired_read.mate2],
                                 [[m1_clip5p, m1_clip3p], [m2_clip5p, m2_clip3p]],
                                 &results,
-                                &pair,
                                 &index.genome,
                                 params,
                                 n_for_mapq,
-                                |records, paired_alns| {
+                                |records, owners| {
                                     // WASP allele-specific filtering: stamp vW/vA/vG by
                                     // re-mapping the allele-swapped pair (STAR waspMap).
                                     if let Some(ctx) = &*wasp_ctx {
                                         crate::wasp::annotate_records_pe(
                                             records,
-                                            paired_alns,
+                                            owners,
+                                            &results,
                                             &m1_seq,
                                             &m2_seq,
                                             &paired_read.name,
@@ -3839,9 +3818,7 @@ fn align_reads_paired_end<W: AlignmentWriter + ?Sized>(
                                         quant.as_ref().and_then(|q| q.splice_tag.as_ref())
                                     {
                                         crate::quant::splice_status::tag_records_pe(
-                                            records,
-                                            paired_alns,
-                                            tx,
+                                            records, owners, &results, tx,
                                         );
                                     }
                                     Ok(())
