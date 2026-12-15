@@ -688,7 +688,7 @@ fn run_smartseq(
                                 reason.unwrap_or(crate::stats::UnmappedReason::Other),
                             );
                         } else if transcripts.len() == 1 {
-                            stats.record_transcript_stats(&transcripts[0]);
+                            stats.record_transcript_stats(&transcripts[0], None);
                         }
                         assign_count(ci, &transcripts);
                     });
@@ -1350,8 +1350,13 @@ fn record_pair_alignment_stats(
         stats.record_half_mapped();
     }
     if results.len() == 1 {
-        for t in pair_result_transcripts(results) {
-            stats.record_transcript_stats(t);
+        let merged = match &results[0] {
+            PairedAlignmentResult::BothMapped(pair) => pair.merged_indels,
+            PairedAlignmentResult::HalfMapped { .. } => None,
+        };
+        for (i, t) in pair_result_transcripts(results).into_iter().enumerate() {
+            // A merged pair's indels are counted once, for the whole pair.
+            stats.record_transcript_stats(t, merged.map(|m| if i == 0 { m } else { [0; 4] }));
         }
     }
 }
@@ -2041,7 +2046,7 @@ fn record_single_stats(
         stats
             .record_unmapped_reason(unmapped_reason.unwrap_or(crate::stats::UnmappedReason::Other));
     } else if transcripts.len() == 1 {
-        stats.record_transcript_stats(&transcripts[0]);
+        stats.record_transcript_stats(&transcripts[0], None);
     }
 }
 

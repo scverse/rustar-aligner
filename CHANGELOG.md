@@ -65,6 +65,28 @@ Sections commonly used: Features, Bug fixes, Other changes.
   read's transcript that hits the edge is kept at score 0, unextended, and
   every transcript of the merged read is split back into mates and rescored,
   not only the best ones.
+- `--peOverlapNbasesMin`: a pair whose merged mates protrude past each other
+  (mate 2 forward at 535973, mate 1 reverse at 535972) is written to SAM
+  without the proper-pair flag 0x2 (161/81, not 163/83), as in STAR. The flag
+  now follows STAR's SAM test, where the first mate may not start before the
+  second nor end after it beyond its soft clip; BAM output keeps 0x2 on every
+  pair, as STAR's does. On 500,000 2x150 C. elegans pairs, 6,015 pairs had
+  the wrong flag.
+- `--peOverlapNbasesMin`: the alignments of a merged pair keep the merged
+  read's window order, and the primary is the first best-scoring one, without
+  the shorter-span tie-break of stitched pairs, as in STAR. On the same
+  C. elegans pairs, 25 multimapping pairs had another primary or order.
+- `--peOverlapNbasesMin`: the score of a merged pair takes its genomic-length
+  penalty over STAR's span, first exon start to last exon end in transcript
+  order, not over the pair's extent. Mates that protrude past each other
+  (mate 1 at 749391, mate 2 at 749281, 150 bases each) score `AS:i:287` as in
+  STAR, not 286.
+- `--peOverlapNbasesMin`: `Log.final.out` counts the insertions and deletions
+  of a merged pair as STAR does, from the merged read: an indel where the
+  mates overlap counts once, and each deletion counts as 1 base long, since
+  STAR sets the deletion length to the deletion count there. The average
+  lengths on the C. elegans pairs are now STAR's 1.07 (deletions) and 1.06
+  (insertions), not 1.30 and 1.04.
 
 - `--alignMatesGapMax` limits the gap between the mates, as in STAR, not the
   fragment span. A pair with mates at 33713 and 33997 (gap 184) was reported

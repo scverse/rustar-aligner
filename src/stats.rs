@@ -166,7 +166,11 @@ impl AlignmentStats {
     /// Record detailed stats from a uniquely mapped transcript.
     /// Walks the CIGAR to extract mapped bases, ins/del counts, and splice motif counts.
     /// Only call this for unique mappers (n_alignments == 1).
-    pub fn record_transcript_stats(&self, transcript: &Transcript) {
+    ///
+    /// `indels` (STAR's `nIns`, `lIns`, `nDel`, `lDel`) replaces the CIGAR's
+    /// insertions and deletions when given (`Stats.cpp:37-40` reads the transcript's
+    /// counters, which a `--peOverlapNbasesMin` pair takes from the merged read).
+    pub fn record_transcript_stats(&self, transcript: &Transcript, indels: Option<[u32; 4]>) {
         use cigar::op::Kind;
         // Walk CIGAR for mapped bases, ins/del
         for op in &transcript.cigar {
@@ -175,18 +179,28 @@ impl AlignmentStats {
                     self.mapped_bases
                         .fetch_add(op.len() as u64, Ordering::Relaxed);
                 }
-                Kind::Insertion => {
+                Kind::Insertion if indels.is_none() => {
                     self.mapped_ins_count.fetch_add(1, Ordering::Relaxed);
                     self.mapped_ins_bases
                         .fetch_add(op.len() as u64, Ordering::Relaxed);
                 }
-                Kind::Deletion => {
+                Kind::Deletion if indels.is_none() => {
                     self.mapped_del_count.fetch_add(1, Ordering::Relaxed);
                     self.mapped_del_bases
                         .fetch_add(op.len() as u64, Ordering::Relaxed);
                 }
-                Kind::Skip | Kind::SoftClip | Kind::HardClip | Kind::Pad => {}
+                _ => {}
             }
+        }
+        if let Some([n_ins, l_ins, n_del, l_del]) = indels {
+            self.mapped_ins_count
+                .fetch_add(n_ins.into(), Ordering::Relaxed);
+            self.mapped_ins_bases
+                .fetch_add(l_ins.into(), Ordering::Relaxed);
+            self.mapped_del_count
+                .fetch_add(n_del.into(), Ordering::Relaxed);
+            self.mapped_del_bases
+                .fetch_add(l_del.into(), Ordering::Relaxed);
         }
 
         // Mismatches
@@ -740,7 +754,7 @@ mod tests {
             junction_strand: vec![],
         };
 
-        stats.record_transcript_stats(&transcript);
+        stats.record_transcript_stats(&transcript, None);
 
         // mapped_bases = 45 + 2 + 50 + 5 = 102
         assert_eq!(stats.mapped_bases.load(Ordering::Relaxed), 102);
@@ -756,6 +770,15 @@ mod tests {
         assert_eq!(stats.splices_by_motif[1].load(Ordering::Relaxed), 1);
         // 1 annotated junction
         assert_eq!(stats.splices_annotated.load(Ordering::Relaxed), 1);
+
+        // A merged peOverlap pair's indels replace the CIGAR's: lDel = nDel.
+        let stats = AlignmentStats::new();
+        stats.record_transcript_stats(&transcript, Some([1, 2, 1, 1]));
+        assert_eq!(stats.mapped_bases.load(Ordering::Relaxed), 102);
+        assert_eq!(stats.mapped_ins_count.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.mapped_ins_bases.load(Ordering::Relaxed), 2);
+        assert_eq!(stats.mapped_del_count.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.mapped_del_bases.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -862,7 +885,7 @@ mod tests {
             junction_strand: vec![],
         };
 
-        stats.record_transcript_stats(&transcript);
+        stats.record_transcript_stats(&transcript, None);
 
         // GT/AG = motif[1] + motif[2] = 1 + 1 = 2
         let gtag = stats.splices_by_motif[1].load(Ordering::Relaxed)

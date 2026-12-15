@@ -453,6 +453,7 @@ mod tests {
             mate1_region: (0, 6),
             mate2_region: (0, 6),
             is_proper_pair: true,
+            merged_indels: None,
             insert_size: 10,
             combined_wt_score: 0,
             output_rank: 0,

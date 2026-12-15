@@ -165,6 +165,11 @@ pub struct PairedAlignment {
     pub combined_wt_score: i32,
     /// Rank in STAR's output order (`trMult`), as [`Transcript::output_rank`].
     pub output_rank: u32,
+    /// For a pair converted from a `--peOverlapNbasesMin` merge: STAR's `nIns`, `lIns`,
+    /// `nDel`, `lDel`, which it copies from the merged read, with `lDel=t.nDel`
+    /// (ReadAlign_peOverlapMergeMap.cpp:255-258). `Log.final.out` counts these instead
+    /// of the mates' CIGARs.
+    pub merged_indels: Option<[u32; 4]>,
 }
 
 impl PairedAlignment {
@@ -1125,6 +1130,11 @@ pub fn align_paired_read(
             merge_params.out_filter_mismatch_nover_read_lmax = 1.0;
             let (merged_transcripts, _merged_chim, _n_mapq, _unmapped, _best) =
                 align_read_inner(&merge.merged, read_name, index, &merge_params, false)?;
+            // STAR converts the merged read's transcripts window by window
+            // (ReadAlign_peOverlapMergeMap.cpp:276-302), so the pairs keep its window
+            // order, not the primary-first order align_read_inner returns.
+            let mut merged_transcripts = merged_transcripts;
+            merged_transcripts.sort_by_key(|t| t.output_rank);
             let mut converted: Vec<PairedAlignmentResult> = Vec::new();
             for t in &merged_transcripts {
                 let Some((m1, m2)) = crate::align::pe_overlap::convert_merged_transcript_to_pe(
@@ -1139,25 +1149,25 @@ pub fn align_paired_read(
                 };
                 let m1_span = m1.genome_end - m1.genome_start;
                 let m2_span = m2.genome_end - m2.genome_start;
-                let combined_span =
-                    m1.genome_end.max(m2.genome_end) - m1.genome_start.min(m2.genome_start);
-                let combined_wt_score = (m1.score - scorer.genomic_length_penalty(m1_span))
-                    + (m2.score - scorer.genomic_length_penalty(m2_span))
-                    + scorer.genomic_length_penalty(combined_span);
                 let is_proper_pair = check_proper_pair(&m1, &m2, params);
                 let insert_size = calculate_insert_size(&m1, &m2);
-                converted.push(PairedAlignmentResult::BothMapped(Box::new(
-                    PairedAlignment {
-                        output_rank: 0,
-                        mate1_transcript: m1,
-                        mate2_transcript: m2,
-                        mate1_region: (0, len1),
-                        mate2_region: (0, len2),
-                        is_proper_pair,
-                        insert_size,
-                        combined_wt_score,
-                    },
-                )));
+                let mut pair = PairedAlignment {
+                    output_rank: 0,
+                    combined_wt_score: (m1.score - scorer.genomic_length_penalty(m1_span))
+                        + (m2.score - scorer.genomic_length_penalty(m2_span)),
+                    mate1_transcript: m1,
+                    mate2_transcript: m2,
+                    mate1_region: (0, len1),
+                    mate2_region: (0, len2),
+                    is_proper_pair,
+                    insert_size,
+                    merged_indels: Some(merged_indels(t)),
+                };
+                // STAR's alignScore takes the length penalty over first exon start to last
+                // exon end in transcript order (Transcript_alignScore.cpp:55-58), not the
+                // pair's extent: shorter when the mates protrude past each other.
+                pair.combined_wt_score += scorer.genomic_length_penalty(pair.star_g_length());
+                converted.push(PairedAlignmentResult::BothMapped(Box::new(pair)));
             }
             if !converted.is_empty() {
                 pe_overlap_replaced = true;
@@ -1235,7 +1245,9 @@ pub fn align_paired_read(
         mult_map_order(
             &mut alignments,
             PairedAlignmentResult::score,
-            PairedAlignmentResult::g_length,
+            // Converted pairs take as trBest the first window with a strictly higher
+            // score, with no gLength tie-break (ReadAlign_peOverlapMergeMap.cpp:296-299).
+            |a: &PairedAlignmentResult| if pe_overlap_replaced { 0 } else { a.g_length() },
             PairedAlignmentResult::output_rank_mut,
             params.out_sam_mult_nmax >= 0,
         );
@@ -1360,20 +1372,55 @@ fn try_pair_transcripts(
         is_proper_pair,
         insert_size,
         combined_wt_score,
+        merged_indels: None,
     })
+}
+
+/// STAR's indel counts of a merged-read transcript as the converted pair keeps them:
+/// `lDel` is set to `nDel` (ReadAlign_peOverlapMergeMap.cpp:255-258).
+fn merged_indels(t: &Transcript) -> [u32; 4] {
+    use noodles::sam::alignment::record::cigar::op::Kind;
+    let ops = |kind| t.cigar.iter().filter(move |op| op.kind() == kind);
+    let n_del = ops(Kind::Deletion).count() as u32;
+    let ins = ops(Kind::Insertion);
+    [
+        ins.clone().count() as u32,
+        ins.map(|op| op.len() as u32).sum(),
+        n_del,
+        n_del,
+    ]
 }
 
 /// Check if paired alignment is a proper pair (SAM flag 0x2).
 ///
-/// STAR's test (ReadAlign_outputTranscriptSAM.cpp:79-81) is geometric and fails only
-/// for mates that protrude past each other, which stitching already rejects with the
-/// default alignEndsProtrude 0. alignMatesGapMax plays no part in it.
+/// STAR's SAM test (ReadAlign_outputTranscriptSAM.cpp:79-81) is geometric: in
+/// transcript order (mate 1 first on the forward strand), the first mate may not start
+/// before the second, nor end after it, beyond its own soft clip. Stitching rejects
+/// such pairs with the default alignEndsProtrude 0, but the pairs converted from a
+/// `--peOverlapNbasesMin` merge (`peOverlapSEtoPE`) never pass that gate. The clips are
+/// in the clipped read's frame, as STAR's EX_R (`--clip*` bases are added at output).
+/// BAM output sets 0x2 on every two-mate alignment (ReadAlign_alignBAM.cpp:189-192).
+/// alignMatesGapMax plays no part in it.
 pub(crate) fn check_proper_pair(
-    _mate1_trans: &Transcript,
-    _mate2_trans: &Transcript,
-    _params: &Parameters,
+    mate1_trans: &Transcript,
+    mate2_trans: &Transcript,
+    params: &Parameters,
 ) -> bool {
-    true
+    use noodles::sam::alignment::record::cigar::op::{Kind, Op};
+    if params.bam_output() {
+        return true;
+    }
+    let (first, second) = if mate1_trans.is_reverse {
+        (mate2_trans, mate1_trans)
+    } else {
+        (mate1_trans, mate2_trans)
+    };
+    let clip = |op: Option<&Op>| {
+        op.filter(|op| op.kind() == Kind::SoftClip)
+            .map_or(0, |op| op.len() as u64)
+    };
+    first.genome_start <= second.genome_start + clip(first.cigar.first())
+        && first.genome_end <= second.genome_end + clip(second.cigar.last())
 }
 
 /// Calculate signed insert size (TLEN)
@@ -1659,6 +1706,7 @@ mod tests {
             mate1_region: (0, 45),
             mate2_region: (0, 45),
             is_proper_pair: true,
+            merged_indels: None,
             insert_size: 0,
             combined_wt_score: 65,
         };
@@ -1960,6 +2008,61 @@ mod tests {
 
         // Distance = 300bp, within default limit (auto mode = unlimited)
         assert!(check_proper_pair(&t1, &t2, &params));
+    }
+
+    #[test]
+    fn test_check_proper_pair_protruding_mates() {
+        use cigar::op::{Kind, Op};
+        // SRR7155097.100080 under --peOverlapNbasesMin 10: mate 1 reverse 150M at
+        // 535971, mate 2 forward 149M1S at 535972. Mate 2 (first in transcript order)
+        // starts after mate 1, so STAR's SAM writes 81/161 without 0x2.
+        let mate = |start: u64, cigar: Vec<Op>, is_reverse: bool| {
+            let len: u64 = cigar
+                .iter()
+                .filter(|op| op.kind() == Kind::Match)
+                .map(|op| op.len() as u64)
+                .sum();
+            Transcript {
+                output_rank: 0,
+                chr_idx: 0,
+                genome_start: start,
+                genome_end: start + len,
+                is_reverse,
+                exons: vec![],
+                cigar,
+                score: 0,
+                n_mismatch: 0,
+                n_gap: 0,
+                n_junction: 0,
+                junction_motifs: vec![],
+                junction_annotated: vec![],
+                junction_strand: vec![],
+            }
+        };
+        let m1 = mate(535_971, vec![Op::new(Kind::Match, 150)], true);
+        let m2 = mate(
+            535_972,
+            vec![Op::new(Kind::Match, 149), Op::new(Kind::SoftClip, 1)],
+            false,
+        );
+        assert!(!check_proper_pair(&m1, &m2, &default_params()));
+        // A leading clip on the first mate covers the protruding base.
+        let m2_clipped = mate(
+            535_972,
+            vec![Op::new(Kind::SoftClip, 1), Op::new(Kind::Match, 149)],
+            false,
+        );
+        assert!(check_proper_pair(&m1, &m2_clipped, &default_params()));
+        // BAM output sets 0x2 regardless (ReadAlign_alignBAM.cpp:189-192).
+        let bam = Parameters::parse_from([
+            "rustar-aligner",
+            "--readFilesIn",
+            "test.fq",
+            "--outSAMtype",
+            "BAM",
+            "Unsorted",
+        ]);
+        assert!(check_proper_pair(&m1, &m2, &bam));
     }
 
     #[test]
@@ -2374,6 +2477,7 @@ mod tests {
             mate1_region: (0, 100),
             mate2_region: (0, 100),
             is_proper_pair: true,
+            merged_indels: None,
             insert_size: 200,
             combined_wt_score: 0,
         }));
@@ -2409,6 +2513,15 @@ mod tests {
             out,
             vec![(89, 91, 0), (89, 90, 1), (88, 91, 2), (89, 90, 3)]
         );
+    }
+
+    #[test]
+    fn mult_map_order_without_g_length_picks_first_best() {
+        // Converted peOverlap pairs: trBest is the first best-scoring window
+        // (ReadAlign_peOverlapMergeMap.cpp:296-299), whatever the spans.
+        let mut items = vec![(88, 90, 0u32), (89, 91, 0), (89, 90, 0)];
+        mult_map_order(&mut items, |t| t.0, |_| 0, |t| &mut t.2, false);
+        assert_eq!(items[0], (89, 91, 1));
     }
 
     #[test]
