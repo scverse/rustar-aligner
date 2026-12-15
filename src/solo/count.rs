@@ -1033,9 +1033,10 @@ fn build_multi_matrices(
     n_features: usize,
     n_barcodes: usize,
     gzip: bool,
-) -> Result<(), Error> {
+) -> Result<HashMap<u32, (f64, u32)>, Error> {
+    let mut totals: HashMap<u32, (f64, u32)> = HashMap::default();
     if methods.is_empty() {
-        return Ok(());
+        return Ok(totals);
     }
     use rayon::prelude::*;
     let mut multi: Vec<&crate::solo::MultiGeneRecord> = multi_records.iter().collect();
@@ -1083,7 +1084,11 @@ fn build_multi_matrices(
             let mut unique: Vec<(u32, f64)> = u.iter().map(|(&g, &c)| (g, c)).collect();
             unique.sort_unstable_by_key(|&(g, _)| g);
             for (k, &m) in methods.iter().enumerate() {
-                for (g, v) in merge_rows(&unique, &distribute_multi(m, u, &mols)) {
+                let mult = distribute_multi(m, u, &mols);
+                if k == 0 {
+                    totals.insert(cb, multi_cell_totals(u, &mult));
+                }
+                for (g, v) in merge_rows(&unique, &mult) {
                     writeln!(writers[k], "{} {} {}", g + 1, cb + 1, v)
                         .map_err(|e| Error::io(e, dir))?;
                     nnz[k] += 1;
@@ -1140,7 +1145,23 @@ fn build_multi_matrices(
         })?;
     }
     let _ = matrix_name; // UniqueAndMult uses a fixed name scheme
-    Ok(())
+    Ok(totals)
+}
+
+/// One cell's `nUMImulti` and `nGenesMulti` for `CellReads.stats`, from its
+/// unique counts `u` and the first method's gene-ascending multi parts: STAR
+/// sums the multi parts, and counts the genes with no unique count
+/// (`SoloFeature_outputResults.cpp:204-216`).
+fn multi_cell_totals(u: &HashMap<u32, f64>, mult: &[(u32, f64)]) -> (f64, u32) {
+    let mut n_umi = 0.0;
+    let mut n_genes = 0;
+    for &(g, c2) in mult {
+        n_umi += c2;
+        if !u.contains_key(&g) {
+            n_genes += 1;
+        }
+    }
+    (n_umi, n_genes)
 }
 
 /// CellRanger's multi-gene UMI resolution, as STAR implements it for
@@ -1743,27 +1764,6 @@ pub fn write_gene_matrix(
             if gzip { " [gzip]" } else { "" },
         );
 
-        // `--soloCellReadStats CB`: the per-cell read summary, alongside the
-        // raw matrix because its UMI and gene columns are the raw totals.
-        if let Some(cell_stats) = &ctx.cell_read_stats {
-            let umi_gene: std::collections::BTreeMap<u32, (u32, u32)> = mstats
-                .cells
-                .iter()
-                .map(|c| (c.cb, (c.n_umis as u32, c.n_genes)))
-                .collect();
-            let path = feature_dir.join("CellReads.stats");
-            let text = cell_stats.lock().unwrap().render(
-                |cb| {
-                    ctx.whitelist
-                        .barcode_string(cb)
-                        .unwrap_or_else(|| cb.to_string())
-                },
-                &umi_gene,
-            );
-            std::fs::write(&path, text).map_err(|e| Error::io(e, &path))?;
-            log::info!("STARsolo: wrote {}/CellReads.stats", feature.dir_name());
-        }
-
         // Filtered (cell-called) matrix per --soloCellFilter. EmptyDrops_CR runs
         // the Monte-Carlo rescue (needs the per-cell profiles in the body).
         let called = if params
@@ -1821,6 +1821,7 @@ pub fn write_gene_matrix(
 
         // --soloMultiMappers: UniqueAndMult-<method>.mtx alongside raw.
         let (mut multi_counted, mut multi_dropped, mut multi_posterior) = (0u64, 0u64, 0u64);
+        let mut multi_totals = None;
         if !multi_methods.is_empty() {
             let mut mg = recorder.multi_gene.lock().unwrap();
             // 1MM_multi barcodes: the same posterior as unique-gene reads; a
@@ -1844,7 +1845,7 @@ pub fn write_gene_matrix(
                 }
             });
             multi_counted = mg.len() as u64;
-            build_multi_matrices(
+            multi_totals = Some(build_multi_matrices(
                 &body,
                 &mg,
                 &mstats.cell_umis,
@@ -1854,13 +1855,45 @@ pub fn write_gene_matrix(
                 n_genes,
                 sorted.len(),
                 gzip,
-            )?;
+            )?);
             log::info!(
                 "STARsolo: wrote {} UniqueAndMult matrices for {} ({} ambiguous reads)",
                 multi_methods.len(),
                 feature.dir_name(),
                 mg.len(),
             );
+        }
+
+        // `--soloCellReadStats Standard`: the per-cell read summary
+        // (`SoloFeature_statsOutput.cpp:87-119`).
+        if let Some(cell_stats) = &ctx.cell_read_stats {
+            let umi_gene: HashMap<u32, (u64, u32)> = mstats
+                .cells
+                .iter()
+                .map(|c| (c.cb, (c.n_umis, c.n_genes)))
+                .collect();
+            let resolve_multi = |c: &[crate::solo::whitelist::CbCandidate]| {
+                resolve_multi_cb(c, &exact_counts, pseudocount)
+            };
+            let resolve = crate::solo::cell_reads::CbResolve {
+                exact_counts: &exact_counts,
+                one_exact,
+                resolve_multi: &resolve_multi,
+            };
+            let path = feature_dir.join("CellReads.stats");
+            let text = cell_stats.lock().unwrap().render(
+                fi,
+                |cb| {
+                    ctx.whitelist
+                        .barcode_string(cb)
+                        .unwrap_or_else(|| cb.to_string())
+                },
+                &resolve,
+                &umi_gene,
+                multi_totals.as_ref(),
+            );
+            std::fs::write(&path, text).map_err(|e| Error::io(e, &path))?;
+            log::info!("STARsolo: wrote {}/CellReads.stats", feature.dir_name());
         }
 
         // Features.stats: the counting-stage figures (`inputRecords`,
