@@ -50,6 +50,8 @@ Sections commonly used: Features, Bug fixes, Other changes.
   counted on that mate's genes, on the strand of STAR's read (a lone mate 2 counts on the
   reverse of its own strand), instead of under `N_unmapped`. On 50k C. elegans pairs,
   `N_unmapped` was 5938 where STAR has 79, and 329 gene lines differed.
+- STARsolo `--soloFeatures SJ`, paired-end: the junctions of a read whose one alignment is a
+  single mate are counted, as in STAR; only a pair with both mates was.
 - The four alignment residuals of DIVERGENCE.md §5 are fixed. On the parity
   suite's yeast (10k and 100k, SE and PE, chimeric, `--outSAMunmapped
   Within`), human chr21 (SE, PE) and fusion runs, alignments, `SJ.out.tab`

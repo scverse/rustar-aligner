@@ -3291,25 +3291,18 @@ fn align_reads_solo_pe<W: AlignmentWriter + ?Sized>(
                                 pair.is_unique,
                             );
 
-                            // SJ feature: junctions crossed by the unique pair (both mates).
-                            let junctions: Vec<(u64, u64)> =
-                                if solo.sj_enabled && pair.both_mapped.len() == 1 && pair.is_unique
-                                {
-                                    let aln = pair.both_mapped[0];
-                                    let mut js = Vec::new();
-                                    for tr in [&aln.mate1_transcript, &aln.mate2_transcript] {
-                                        if tr.n_junction > 0 {
-                                            js.extend(
-                                                extract_junction_keys(tr, &index)
-                                                    .into_iter()
-                                                    .map(|k| (k.intron_start, k.intron_end)),
-                                            );
-                                        }
-                                    }
-                                    js
-                                } else {
-                                    Vec::new()
-                                };
+                            // SJ feature: junctions crossed by the read's one alignment, both
+                            // mates or a single one (`SoloReadFeature_record.cpp:128-145`).
+                            let junctions: Vec<(u64, u64)> = if solo.sj_enabled && pair.is_unique {
+                                pair_result_transcripts(&results)
+                                    .into_iter()
+                                    .filter(|tr| tr.n_junction > 0)
+                                    .flat_map(|tr| extract_junction_keys(tr, &index))
+                                    .map(|k| (k.intron_start, k.intron_end))
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
 
                             // Solo quantification: union both mates (strand from mate 1)
                             // for a both-mapped pair; the mapped mate for a single-mate

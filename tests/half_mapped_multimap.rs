@@ -47,6 +47,7 @@ struct Run {
     records: Vec<Vec<String>>,
     log: String,
     genes: Option<String>,
+    solo_sj: Option<String>,
 }
 
 fn run(mate1: &[u8], mate2: &[u8], options: &[&str]) -> Run {
@@ -102,6 +103,7 @@ fn run(mate1: &[u8], mate2: &[u8], options: &[&str]) -> Run {
             .collect(),
         log: read("Log.final.out").unwrap(),
         genes: read("ReadsPerGene.out.tab").ok(),
+        solo_sj: read("Solo.out/SJ/raw/matrix.mtx").ok(),
     }
 }
 
@@ -332,4 +334,26 @@ fn solo_unmapped_pair_keeps_the_barcode_bases() {
     assert_eq!(run.records[0][1], "77");
     assert_eq!(run.records[0][9].as_bytes(), mate1);
     assert_eq!(run.records[0][10].len(), mate1.len());
+}
+
+#[test]
+fn solo_sj_counts_a_single_mate_junction() {
+    let g = genome();
+    // GT..AG intron at 6007..6129 (0-based), 50 bases on either side.
+    let spliced = [&g[5957..6007], &g[6129..6179]].concat();
+    // A whitelist, as rustar-aligner writes no matrix without one.
+    let dir = TempDir::new().unwrap();
+    let whitelist = dir.path().join("wl.txt");
+    fs::write(&whitelist, [&BARCODE[..16], b"\n"].concat()).unwrap();
+    let run = run(
+        &[BARCODE, &spliced].concat(),
+        &no_mate(),
+        &solo_options(
+            whitelist.to_str().unwrap(),
+            &["--soloFeatures", "Gene", "SJ"],
+        ),
+    );
+    assert_eq!(run.records[0][5], "28S50M122N50M");
+    let sj = run.solo_sj.unwrap();
+    assert!(sj.ends_with("\n1 1 1\n"), "{sj}");
 }
