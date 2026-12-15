@@ -189,6 +189,13 @@ impl AlignmentStats {
             }
         }
 
+        // STAR's nDel/lDel also hold the short annotated junctions of general stitching.
+        let (n_del, l_del) = transcript.annot_del;
+        self.mapped_del_count
+            .fetch_add(u64::from(n_del), Ordering::Relaxed);
+        self.mapped_del_bases
+            .fetch_add(u64::from(l_del), Ordering::Relaxed);
+
         // Mismatches
         self.mapped_mismatches
             .fetch_add(transcript.n_mismatch as u64, Ordering::Relaxed);
@@ -709,6 +716,7 @@ mod tests {
 
         // Build a transcript with known CIGAR: 5S 45M 3I 2M 100N 50M 2D 5M
         let transcript = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 1000,
@@ -835,6 +843,7 @@ mod tests {
 
         // Transcript with multiple junction types
         let transcript = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 1000,

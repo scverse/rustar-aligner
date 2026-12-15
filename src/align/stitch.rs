@@ -1124,18 +1124,25 @@ pub(crate) struct ExonBlock {
     /// EX_sjA). Two halves of one Gsj hit are stitched through that
     /// annotated junction directly, without the junction scan.
     pub(crate) sj_a: Option<usize>,
+    /// The gap before this exon is an annotated junction shorter than
+    /// `--alignIntronMin` found by general stitching: a junction (`canonSJ` is its
+    /// `sjdbMotif`) that STAR also counts in `nDel`/`lDel`
+    /// (`stitchAlignToTranscript.cpp:216-231, 318-324`).
+    pub(crate) annot_del: bool,
 }
 
 impl ExonBlock {
     /// Whether the gap to `next`, an exon of the same mate, is a splice junction
     /// (STAR's `canonSJ >= 0`) rather than an indel: a gap of at least
-    /// `--alignIntronMin`, or the two halves of one Gsj hit stitched through their
-    /// annotated junction, whatever its length (`stitchAlignToTranscript.cpp:18-34`).
+    /// `--alignIntronMin`, the two halves of one Gsj hit stitched through their
+    /// annotated junction, whatever its length (`stitchAlignToTranscript.cpp:18-34`),
+    /// or a shorter gap found in the annotation ([`ExonBlock::annot_del`]).
     /// Walks over `junction_*` must use this to stay in step with the stitcher.
     pub(crate) fn junction_to(&self, next: &ExonBlock, align_intron_min: u32) -> bool {
         let read_gap = next.read_start as i64 - self.read_end as i64;
         let del = next.genome_start as i64 - self.genome_end as i64 - read_gap.max(0);
         del >= align_intron_min as i64
+            || next.annot_del
             || (read_gap == 0 && self.sj_a.is_some() && self.sj_a == next.sj_a)
     }
 }
@@ -1369,6 +1376,7 @@ fn stitch_align_in_place(
             genome_end: wa.sa_pos + wa.length as u64,
             mate_id: wa.mate_id,
             sj_a: wa.sj_a,
+            annot_del: false,
         });
         new_wt.read_end = wa.read_pos + wa.length;
         new_wt.genome_end = wa.sa_pos + wa.length as u64;
@@ -1560,6 +1568,38 @@ fn stitch_align_in_place(
             }
         }
 
+        // STAR looks a deletion up in the sjdb too (`stitchAlignToTranscript.cpp:
+        // 216-231`): a gap shorter than --alignIntronMin that is annotated at the
+        // flushed position is an annotated junction, `canonSJ = sjdbMotif`. The
+        // motif (u8, STAR's code) of the hit.
+        let short_annot = if sjdb_junction.is_none() && del < scorer.align_intron_min {
+            let donor_fwd = (donor_sa as i64 + jr_shift as i64) as u64;
+            let acceptor_fwd = donor_fwd + del as u64 - 1;
+            let prepared = &index.prepared_junctions;
+            prepared
+                .binary_search_by(|p| {
+                    p.stored_start()
+                        .cmp(&donor_fwd)
+                        .then(p.stored_end().cmp(&acceptor_fwd))
+                })
+                .ok()
+                .map(|k| prepared[k].motif)
+        } else {
+            None
+        };
+        let is_splice = is_splice || short_annot.is_some();
+        // A canonical annotated junction is not shifted, so the motif is read where
+        // the scan put it; a non-canonical one is `jCan = 0` wherever it sits.
+        let motif = match short_annot {
+            Some(0) => crate::align::score::SpliceMotif::NonCanonical,
+            Some(_) => scorer.detect_splice_motif(
+                (donor_sa as i64 + jr_shift as i64) as u64,
+                del,
+                &index.genome,
+            ),
+            None => motif,
+        };
+
         // Clamp shift: jr_shift = STAR's jR. Lower bound: can't consume entire exon A.
         // Upper bound: scan already limited to < shared+eff_length but clamp for safety.
         let prev_match_len = (last_exon.read_end - last_exon.read_start) as i32;
@@ -1660,7 +1700,8 @@ fn stitch_align_in_place(
                     .into_iter()
                     .find(|&s| db.is_annotated(cluster.chr_idx, donor_fwd, acceptor_fwd, s))
             });
-            let is_annotated = sjdb_junction.is_some() || db_strand.is_some();
+            let is_annotated =
+                sjdb_junction.is_some() || db_strand.is_some() || short_annot.is_some();
             let mut annotated_strand = sjdb_junction.map(|pj| pj.strand).or(db_strand);
 
             // STAR stitchAlignToTranscript.cpp:155-172: the scan flushes a
@@ -1720,6 +1761,9 @@ fn stitch_align_in_place(
             new_wt.junction_annotated.push(is_annotated);
             new_wt.junction_strand.push(sj_strand);
             new_wt.junction_shifts.push((jj_l, jj_r));
+            if short_annot.is_some() {
+                new_wt.n_gap += 1; // STAR's nDel (`stitchAlignToTranscript.cpp:318-324`)
+            }
         } else {
             // Deletion gap scoring
             let del_score = scorer.score_del_open + scorer.score_del_base * del as i32;
@@ -1749,6 +1793,7 @@ fn stitch_align_in_place(
             genome_end: b_genome_start + b_len as u64,
             mate_id: wa.mate_id,
             sj_a: wa.sj_a,
+            annot_del: short_annot.is_some(),
         });
     } else {
         // Insertion: read_gap > genome_gap
@@ -1853,6 +1898,7 @@ fn stitch_align_in_place(
             genome_end: eff_genome_pos + eff_length as u64,
             mate_id: wa.mate_id,
             sj_a: wa.sj_a,
+            annot_del: false,
         });
     }
 
@@ -2245,6 +2291,7 @@ pub(crate) fn finalize_transcript(
                 // sjdbMotif there, `stitchAlignToTranscript.cpp:18-34`).
                 let annotated = read_gap == 0 && prev.sj_a.is_some() && prev.sj_a == exon.sj_a;
                 if annotated
+                    || exon.annot_del
                     || (del >= scorer.align_intron_min as usize
                         && del <= scorer.align_intron_max as usize)
                 {
@@ -2385,7 +2432,18 @@ pub(crate) fn finalize_transcript(
     let length_penalty = scorer.genomic_length_penalty(genomic_span);
     let final_score = (adjusted_score + length_penalty).max(0);
 
+    let annot_del = wt
+        .exons
+        .windows(2)
+        .filter(|w| w[1].annot_del)
+        .fold((0, 0), |(n, l), w| {
+            let del =
+                w[1].genome_start - w[0].genome_end - (w[1].read_start - w[0].read_end) as u64;
+            (n + 1, l + del as u32)
+        });
+
     Some(Transcript {
+        annot_del,
         output_rank: 0,
         chr_idx: cluster.chr_idx,
         genome_start: t_genome_start,
@@ -2971,6 +3029,7 @@ fn stitch_recurse(
             genome_end: wa.sa_pos + wa.length as u64,
             mate_id: wa.mate_id,
             sj_a: wa.sj_a,
+            annot_del: false,
         });
         new_wt.score = wa.length as i32;
         new_wt.read_start = wa.read_pos;
@@ -3531,6 +3590,7 @@ mod tests {
             genome_end: 1_060,
             mate_id: 1,
             sj_a: None,
+            annot_del: false,
         });
         wt.read_start = 61;
         wt.read_end = 121;
@@ -3564,6 +3624,7 @@ mod tests {
             genome_end: 560,
             mate_id: 0,
             sj_a: None,
+            annot_del: false,
         });
         wt.read_start = 0;
         wt.read_end = 60;
@@ -3885,6 +3946,7 @@ mod tests {
             genome_end: 20,
             mate_id: 2,
             sj_a: Some(0),
+            annot_del: false,
         });
         wt.score = 20;
         wt.read_start = 0;
@@ -3924,6 +3986,116 @@ mod tests {
         );
         assert_eq!(out.junction_annotated, vec![true]);
         assert_eq!(out.junction_shifts, vec![(1, 0)]);
+    }
+
+    /// General stitching looks a gap shorter than --alignIntronMin up in the
+    /// sjdb, as STAR (`stitchAlignToTranscript.cpp:216-231`): annotated, it is a
+    /// junction scored with sjdbScore, written `N`, and still one of STAR's
+    /// deletions (`nDel`/`lDel`). STAR 2.7.11b on a 15 bp annotated GT/AG intron
+    /// writes `50M15N50M`, lists the junction in SJ.out.tab and counts 15
+    /// deleted bases per read in Log.final.out.
+    #[test]
+    fn short_annotated_gap_is_a_junction_in_general_stitching() {
+        use crate::junction::SpliceJunctionDb;
+        use crate::junction::sjdb_insert::PreparedJunction;
+
+        let enc = |s: &str| -> Vec<u8> {
+            s.bytes()
+                .map(|b| match b {
+                    b'A' => 0,
+                    b'C' => 1,
+                    b'G' => 2,
+                    _ => 3,
+                })
+                .collect()
+        };
+        let e1 = "ACGTTGCAAGTCCATGACTC";
+        let intron = "GTCCTCAACTCAGAG";
+        let e2 = "TGACCTGAGTCAGGTACTAC";
+        let mut index = make_index_with_seq(&enc(&format!("{e1}{intron}{e2}")));
+        let read_seq = enc(&format!("{e1}{e2}"));
+        let scorer = AlignmentScorer::from_params_minimal();
+        let cluster = SeedCluster {
+            alignments: Vec::new(),
+            chr_idx: 0,
+            genome_start: 0,
+            genome_end: 55,
+            is_reverse: false,
+            anchor_idx: 0,
+            anchor_bin: 0,
+        };
+        let mut wt = WorkingTranscript::new();
+        wt.exons.push(ExonBlock {
+            read_start: 0,
+            read_end: 20,
+            genome_start: 0,
+            genome_end: 20,
+            mate_id: 2,
+            sj_a: None,
+            annot_del: false,
+        });
+        wt.score = 20;
+        wt.read_end = 20;
+        wt.genome_end = 20;
+        let wa = WindowAlignment {
+            seed_idx: 0,
+            read_pos: 20,
+            length: 20,
+            genome_pos: 35,
+            sa_pos: 35,
+            n_rep: 1,
+            is_anchor: false,
+            mate_id: 2,
+            sj_a: None,
+        };
+        let stitch = |index: &GenomeIndex| {
+            let mut jcache = crate::align::score::JunctionScanCache::new();
+            stitch_align_to_transcript(
+                &wt,
+                &wa,
+                &read_seq,
+                index,
+                &scorer,
+                &cluster,
+                Some(&index.junction_db),
+                0,
+                &mut jcache,
+                "",
+            )
+        };
+
+        // Not annotated: a 15 bp deletion.
+        let del = stitch(&index).expect("stitches as a deletion");
+        assert_eq!((del.n_junction, del.n_gap), (0, 1));
+        assert!(!del.exons[1].annot_del);
+
+        index.prepared_junctions = vec![PreparedJunction {
+            chr_idx: 0,
+            start_pos: 20,
+            end_pos: 34,
+            motif: 1,
+            shift_left: 0,
+            shift_right: 0,
+            strand: 1,
+            src_strand: 1,
+            priority: 20,
+        }];
+        index.junction_db = SpliceJunctionDb::from_raw_junctions(&[(0, 20, 34, 1)]);
+        let out = stitch(&index).expect("stitches through the annotated junction");
+        assert_eq!(out.junction_annotated, vec![true]);
+        assert_eq!(
+            out.junction_motifs,
+            vec![crate::align::score::SpliceMotif::GtAg]
+        );
+        assert_eq!((out.n_junction, out.n_gap), (1, 1));
+        assert!(out.exons[1].annot_del);
+        assert_eq!(out.score - wt.score, 20 + scorer.sjdb_score);
+        let t = finalize_transcript(
+            &out, &read_seq, &index, &scorer, &cluster, false, true, true,
+        )
+        .expect("finalizes");
+        assert_eq!(t.cigar_string(), "20M15N20M");
+        assert_eq!(t.annot_del, (1, 15));
     }
 
     /// Two halves of one Gsj hit stitch through their annotated junction even
@@ -3981,6 +4153,7 @@ mod tests {
             genome_end: 20,
             mate_id: 2,
             sj_a: Some(0),
+            annot_del: false,
         });
         wt.score = 20;
         wt.read_start = 0;
@@ -4437,6 +4610,7 @@ mod tests {
             genome_end: 8,
             mate_id: 2,
             sj_a: None,
+            annot_del: false,
         });
         wt.read_end = 8;
         wt.genome_end = 8;
@@ -4473,6 +4647,7 @@ mod tests {
             genome_end: 2,
             mate_id: 2,
             sj_a: None,
+            annot_del: false,
         });
         wt.read_start = 0;
         wt.read_end = 2;
@@ -4551,6 +4726,7 @@ mod tests {
             genome_end: g + l as u64,
             mate_id: 2,
             sj_a,
+            annot_del: false,
         };
         for (mid, kept) in [(2usize, false), (7, true)] {
             let read = enc(&format!("{e1}{}{e3}", &e2[..mid]));

@@ -37,6 +37,11 @@ pub struct Transcript {
     /// STAR's `sjStr` per junction: the annotated strand of an sjdb junction,
     /// else the motif's strand; 1 = +, 2 = -, 0 = undefined.
     pub junction_strand: Vec<u8>,
+    /// Count and total length of the annotated junctions shorter than
+    /// `--alignIntronMin` found by general stitching: junctions (`N`) that STAR
+    /// also counts in `nDel`/`lDel` (`stitchAlignToTranscript.cpp:318-324`), so in
+    /// Log.final.out's deletions.
+    pub annot_del: (u32, u32),
 }
 
 /// An exon segment in a transcript.
@@ -172,6 +177,7 @@ mod tests {
     fn test_cigar_string() {
         use cigar::op::{Kind, Op};
         let transcript = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 100,
@@ -219,6 +225,7 @@ mod tests {
     fn test_transcript_lengths() {
         use cigar::op::{Kind, Op};
         let transcript = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 100,
@@ -271,6 +278,7 @@ mod tests {
     fn test_count_soft_clips_both_ends() {
         use cigar::op::{Kind, Op};
         let transcript = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 100,
@@ -300,6 +308,7 @@ mod tests {
     fn test_count_soft_clips_left_only() {
         use cigar::op::{Kind, Op};
         let transcript = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 100,
@@ -325,6 +334,7 @@ mod tests {
     fn test_count_soft_clips_none() {
         use cigar::op::{Kind, Op};
         let transcript = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 100,

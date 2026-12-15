@@ -828,6 +828,7 @@ mod tests {
 
     fn make_transcript(chr_idx: usize, gs: u64, ge: u64, is_reverse: bool) -> Transcript {
         Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx,
             genome_start: gs,
@@ -951,6 +952,7 @@ mod tests {
                 continue;
             }
             let t = Transcript {
+                annot_del: (0, 0),
                 output_rank: 0,
                 chr_idx: 0,
                 genome_start: t_exons[0].genome_start,
