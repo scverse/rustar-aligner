@@ -562,7 +562,8 @@ impl GeneCounts {
                 return;
             }
             [PairedAlignmentResult::BothMapped(pair)] => (
-                gene_ann.overlapping_gene_strands(&[&pair.mate1_transcript, &pair.mate2_transcript]),
+                gene_ann
+                    .overlapping_gene_strands(&[&pair.mate1_transcript, &pair.mate2_transcript]),
                 pair.mate1_transcript.is_reverse,
             ),
             [
