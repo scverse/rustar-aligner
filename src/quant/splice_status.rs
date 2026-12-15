@@ -601,20 +601,30 @@ impl SplicingCounts {
         }
     }
 
-    /// Count a read pair, with GeneCounts' rules (`GeneCounts::count_pe_read`:
-    /// half-mapped pairs count as unmapped).
-    pub fn count_pe_read(
-        &self,
-        both_mapped: &[&PairedAlignment],
-        n_alignments: usize,
-        idx: &TranscriptomeIndex,
-    ) {
-        if n_alignments > 1 {
-            self.n_multimapping.fetch_add(1, Ordering::Relaxed);
-        } else if both_mapped.is_empty() {
-            self.n_unmapped.fetch_add(1, Ordering::Relaxed);
-        } else {
-            self.record(&classify_read(&AlignBlocks::from_pair(both_mapped[0]), idx));
+    /// Count a read pair, with GeneCounts' rules (`GeneCounts::count_pe_read`):
+    /// its one alignment, a single mate included, on the strand of STAR's read.
+    pub fn count_pe_read(&self, results: &[PairedAlignmentResult], idx: &TranscriptomeIndex) {
+        match results {
+            [] => {
+                self.n_unmapped.fetch_add(1, Ordering::Relaxed);
+            }
+            [PairedAlignmentResult::BothMapped(pair)] => {
+                self.record(&classify_read(&AlignBlocks::from_pair(pair), idx));
+            }
+            [
+                PairedAlignmentResult::HalfMapped {
+                    mapped_transcript,
+                    mate1_is_mapped,
+                },
+            ] => {
+                // A lone mate 2 reads the reverse of its own strand.
+                let mut blocks = AlignBlocks::from_transcript(mapped_transcript);
+                blocks.is_reverse ^= !mate1_is_mapped;
+                self.record(&classify_read(&blocks, idx));
+            }
+            _ => {
+                self.n_multimapping.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 
@@ -1140,6 +1150,26 @@ mod tests {
         assert_eq!(get("N_noFeature"), ["1", "1", "4"]);
         assert_eq!(get("N_unspliced"), ["1", "1", "0"]);
         assert_eq!(get("fraction_unspliced"), ["0.3333", "0.3333", "NA"]);
+    }
+
+    #[test]
+    fn single_mate_pair_counts_on_the_read_strand() {
+        // A lone mate 2 on the - strand is a + read, sense for G1.
+        let g = genome();
+        let idx = index();
+        let counts = SplicingCounts::new(idx.gene_ids.len());
+        counts.count_pe_read(
+            &[PairedAlignmentResult::HalfMapped {
+                mapped_transcript: aln(&g, 0, &[(2050, 2100)], true),
+                mate1_is_mapped: false,
+            }],
+            &idx,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let tab = dir.path().join("t.tab");
+        counts.write_table(&tab, &idx).unwrap();
+        let tab = std::fs::read_to_string(tab).unwrap();
+        assert_eq!(tab.lines().nth(1).unwrap(), "G1\t1\t0\t0\t1\t0\t0\t0\t0\t0");
     }
 
     #[test]

@@ -52,6 +52,9 @@ Sections commonly used: Features, Bug fixes, Other changes.
   `N_unmapped` was 5938 where STAR has 79, and 329 gene lines differed.
 - STARsolo `--soloFeatures SJ`, paired-end: the junctions of a read whose one alignment is a
   single mate are counted, as in STAR; only a pair with both mates was.
+- `--quantGeneSplicing Yes` (`ReadsPerGeneSplicing.out.tab`, a rustar-aligner extension) follows
+  `GeneCounts` for a pair whose one alignment is a single mate: it is classified from that
+  mate, on the strand of STAR's read, instead of counted as unmapped.
 - The four alignment residuals of DIVERGENCE.md §5 are fixed. On the parity
   suite's yeast (10k and 100k, SE and PE, chimeric, `--outSAMunmapped
   Within`), human chr21 (SE, PE) and fusion runs, alignments, `SJ.out.tab`

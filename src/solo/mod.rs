@@ -2259,13 +2259,13 @@ impl SoloContext {
     }
 
     /// Process one 5' paired-end solo read (`--soloBarcodeMate 1`): the barcode is
-    /// from mate 1, and both mates align as a pair. Genes are assigned from the
-    /// union of both mates evaluated against the pair's (mate 1's) transcription
-    /// strand — matching STAR's PE quantification (cf. [`crate::quant`]'s
-    /// `count_pe_read`). Each aligned pair counts as one locus.
+    /// from mate 1. Genes are assigned from the union of both mates evaluated
+    /// against the pair's (mate 1's) transcription strand — matching STAR's PE
+    /// quantification (cf. [`crate::quant`]'s `count_pe_read`). Each alignment
+    /// counts as one locus.
     ///
     /// `results` are the read's alignments, pairs and single mates (>1 ⇒
-    /// multimapper). `junctions` are the pair's crossed junctions.
+    /// multimapper). `junctions` are the junctions of its one alignment.
     pub fn process_read_pe(
         &self,
         results: &[crate::align::read_align::PairedAlignmentResult],

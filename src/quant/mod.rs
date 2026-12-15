@@ -748,18 +748,16 @@ impl QuantContext {
         both_mapped: &[&PairedAlignment],
         results: &[PairedAlignmentResult],
     ) {
-        let n_alignments = results.len();
         if let Some(g) = &self.gene {
             if let Some(c) = &g.counts {
                 c.count_pe_read(results, &g.gene_ann);
             }
-            if let Some(c) = g.coverage.as_ref().filter(|_| n_alignments == 1) {
+            if let Some(c) = g.coverage.as_ref().filter(|_| results.len() == 1) {
                 c.coverage.count_pe_read(both_mapped, &g.gene_ann);
             }
         }
         if let Some(v) = &self.splicing {
-            v.counts
-                .count_pe_read(both_mapped, n_alignments, &v.transcriptome);
+            v.counts.count_pe_read(results, &v.transcriptome);
         }
     }
 

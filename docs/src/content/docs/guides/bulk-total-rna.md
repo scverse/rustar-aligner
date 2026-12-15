@@ -148,7 +148,8 @@ single-cell spliced / unspliced matrices, one read standing for one molecule:
    retains).
 
 Unmapped, too-many-loci and multimapping reads are accounted as in
-`GeneCounts`; pairs with a single mapped mate count as unmapped.
+`GeneCounts`; as there, a pair whose one alignment is a single mate is
+classified from that mate.
 
 - `sample_ReadsPerGeneSplicing.out.tab`: a header line, then one line per gene
   (in `geneInfo.tab` order) with spliced, unspliced and ambiguous counts for
