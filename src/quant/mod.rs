@@ -16,7 +16,7 @@ use std::io::Write as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::align::read_align::{PairedAlignment, PairedAlignmentResult};
+use crate::align::read_align::PairedAlignmentResult;
 use crate::align::transcript::Transcript;
 use crate::error::Error;
 use crate::genome::Genome;
@@ -741,19 +741,14 @@ impl QuantContext {
         }
     }
 
-    /// Count a read pair in every enabled quantification; `both_mapped` are the
-    /// pairs among its `results`.
-    pub fn count_pe_read(
-        &self,
-        both_mapped: &[&PairedAlignment],
-        results: &[PairedAlignmentResult],
-    ) {
+    /// Count a read pair, from its alignments, in every enabled quantification.
+    pub fn count_pe_read(&self, results: &[PairedAlignmentResult]) {
         if let Some(g) = &self.gene {
             if let Some(c) = &g.counts {
                 c.count_pe_read(results, &g.gene_ann);
             }
-            if let Some(c) = g.coverage.as_ref().filter(|_| results.len() == 1) {
-                c.coverage.count_pe_read(both_mapped, &g.gene_ann);
+            if let Some(c) = &g.coverage {
+                c.coverage.count_pe_read(results, &g.gene_ann);
             }
         }
         if let Some(v) = &self.splicing {

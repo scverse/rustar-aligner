@@ -18,7 +18,7 @@ use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 
-use crate::align::read_align::PairedAlignment;
+use crate::align::read_align::PairedAlignmentResult;
 use crate::align::transcript::Transcript;
 use crate::error::Error;
 use crate::quant::GeneAnnotation;
@@ -117,20 +117,30 @@ impl GeneCoverage {
         self.n_counted.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Paired-end: the fragment is one observation. Mate blocks are merged
-    /// before accumulation, so an overlapping pair contributes 1 per base; the
-    /// gap between the mates is not filled. DegNorm's paired mode means the
-    /// same, but differs in detail (DIVERGENCE.md §1.5).
-    pub fn count_pe_read(&self, both_mapped: &[&PairedAlignment], ann: &GeneAnnotation) {
-        if both_mapped.len() != 1 {
-            return;
-        }
-        let pair = both_mapped[0];
+    /// Paired-end: the fragment is one observation, its one alignment's mates
+    /// (one for a single-mate alignment, as `GeneCounts` counts it). Mate
+    /// blocks are merged before accumulation, so an overlapping pair
+    /// contributes 1 per base; the gap between the mates is not filled.
+    /// DegNorm's paired mode means the same, but differs in detail
+    /// (DIVERGENCE.md §1.5).
+    pub fn count_pe_read(&self, results: &[PairedAlignmentResult], ann: &GeneAnnotation) {
+        let mates: Vec<&Transcript> = match results {
+            [PairedAlignmentResult::BothMapped(pair)] => {
+                vec![&pair.mate1_transcript, &pair.mate2_transcript]
+            }
+            [
+                PairedAlignmentResult::HalfMapped {
+                    mapped_transcript, ..
+                },
+            ] => vec![mapped_transcript],
+            _ => return,
+        };
         let mut genes = Vec::new();
-        let mut genes2 = Vec::new();
-        ann.overlapping_genes_into(&pair.mate1_transcript, &mut genes);
-        ann.overlapping_genes_into(&pair.mate2_transcript, &mut genes2);
-        genes.extend_from_slice(&genes2);
+        let mut mate_genes = Vec::new();
+        for t in &mates {
+            ann.overlapping_genes_into(t, &mut mate_genes);
+            genes.extend_from_slice(&mate_genes);
+        }
         genes.sort_unstable();
         genes.dedup();
         if genes.len() != 1 {
@@ -138,11 +148,9 @@ impl GeneCoverage {
         }
         let g = genes[0];
 
-        let mut blocks: Vec<(u64, u64)> = pair
-            .mate1_transcript
-            .exons
+        let mut blocks: Vec<(u64, u64)> = mates
             .iter()
-            .chain(pair.mate2_transcript.exons.iter())
+            .flat_map(|t| &t.exons)
             .map(|e| (e.genome_start, e.genome_end))
             .collect();
         blocks.sort_unstable();
@@ -331,6 +339,7 @@ impl CoverageFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::align::read_align::PairedAlignment;
     use crate::align::transcript::{Exon, Transcript};
 
     /// One two-exon gene on chr1: `[100,110)` and `[200,205)`, transcript length 15.
@@ -457,8 +466,24 @@ mod tests {
             combined_wt_score: 0,
             output_rank: 0,
         };
-        cov.count_pe_read(&[&pair], &ann);
+        cov.count_pe_read(&[PairedAlignmentResult::BothMapped(Box::new(pair))], &ann);
         assert_eq!(cov.gene_slice(0)[..10], [1u32; 10]);
+        assert_eq!(cov.gene_count(0), 1);
+        assert_eq!(cov.n_counted(), 1);
+    }
+
+    #[test]
+    fn a_single_mate_alignment_is_a_fragment() {
+        let ann = two_exon_ann();
+        let cov = GeneCoverage::new(&ann);
+        cov.count_pe_read(
+            &[PairedAlignmentResult::HalfMapped {
+                mapped_transcript: tr(&[(104, 110)]),
+                mate1_is_mapped: false,
+            }],
+            &ann,
+        );
+        assert_eq!(cov.gene_slice(0)[..10], [0, 0, 0, 0, 1, 1, 1, 1, 1, 1]);
         assert_eq!(cov.gene_count(0), 1);
         assert_eq!(cov.n_counted(), 1);
     }
