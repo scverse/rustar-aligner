@@ -266,6 +266,27 @@ fn mates_that_cannot_pair_are_two_alignments() {
     assert_eq!(run.tag(1, "NH"), "2");
 }
 
+#[test]
+fn mate_clipped_to_nothing_leaves_the_other_mapped_alone() {
+    let g = genome();
+    let adapter = b"AGATCGGAAGAGCACACGTCTGAACTCCAGTCAC";
+    let clip = [
+        "--clip3pAdapterSeq",
+        "AGATCGGAAGAGC",
+        "--clip3pAdapterMMp",
+        "0.1",
+        "--outSAMunmapped",
+        "Within",
+    ];
+    let run1 = run(&g[1000..1100], adapter, &clip);
+    assert_eq!(run1.core(), [(73, 1001, 255, 0), (133, 0, 0, 1001)]);
+    assert_eq!(run1.records[1][9], String::from_utf8_lossy(adapter));
+    assert_eq!(run1.count("Uniquely mapped reads number"), 1);
+
+    let run2 = run(adapter, &g[1000..1100], &clip);
+    assert_eq!(run2.core(), [(137, 1001, 255, 0), (69, 0, 0, 1001)]);
+}
+
 /// Not compared with STAR: its `--quantMode` fails on this machine. By the rule
 /// that an alignment count above one is a multimapper.
 #[test]
