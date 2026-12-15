@@ -28,6 +28,20 @@ Sections commonly used: Features, Bug fixes, Other changes.
   `NH:3 MAPQ:1` on all 3 copies. The unmapped mate's record is written only under
   `--outSAMunmapped Within`, after the read's alignments; `Within KeepPairs` writes one after
   each single-mate alignment. `NH` of a pair also counts alignments past `--outSAMmultNmax`.
+- A read of a pair with a single-mate alignment gets its tags like any other read (the
+  "single-mate" residual of DIVERGENCE.md §5). Its mapped records carry WASP
+  `vW`/`vA`/`vG`, `--outSAMsplicingStatus` `sp` and STARsolo `GX`/`GN`/`gx`/`gn`/`sF`; the
+  unmapped mate's record carries none, as in STAR. Checked against STAR 2.7.11b on 50k
+  C. elegans pairs, 8k of them with single-mate alignments: the WASP tags and the solo gene
+  tags and counts (`Gene` and `GeneFull`, `--soloBarcodeMate 1`) now match. Found on the
+  way, and fixed with it:
+  - WASP `vA`/`vG` list a reverse pair's left mate (mate 2) first, as STAR does; `vW` tries
+    the allele combinations in STAR's order, which decides between codes 4, 5 and 6; and
+    `vA`/`vG` are written on every alignment of a multimapper that overlaps a variant, also
+    when its primary does not. These changed ordinary pairs too, and the last two
+    single-end reads.
+  - STARsolo classifies a mate-2-only alignment on the strand of STAR's read, the reverse of
+    mate 2's own strand, for its gene tags and its counts.
 - The four alignment residuals of DIVERGENCE.md §5 are fixed. On the parity
   suite's yeast (10k and 100k, SE and PE, chimeric, `--outSAMunmapped
   Within`), human chr21 (SE, PE) and fusion runs, alignments, `SJ.out.tab`

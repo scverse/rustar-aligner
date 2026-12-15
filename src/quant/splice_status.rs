@@ -37,7 +37,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use noodles::sam::alignment::record::cigar::op::Kind;
 
-use crate::align::read_align::PairedAlignment;
+use crate::align::read_align::{PairedAlignment, PairedAlignmentResult};
 use crate::align::transcript::Transcript;
 use crate::error::Error;
 use crate::quant::transcriptome::{TrExon, TranscriptomeIndex};
@@ -478,19 +478,31 @@ pub fn tag_records_se(
     }
 }
 
-/// Add `sp:A:{S,U,A}` to paired-end records (mate 1 and mate 2 records per
-/// pair, in `pairs` order, as built by `SamWriter::build_paired_records`);
-/// both mates carry the fragment's status.
+/// Add `sp:A:{S,U,A}` to paired-end records; `owners` is each record's
+/// alignment in `results` (`SamWriter::paired_record_owners`). Both mates of
+/// a pair carry the fragment's status, a single mate its own, and an unmapped
+/// mate none.
 pub fn tag_records_pe(
     records: &mut [noodles::sam::alignment::RecordBuf],
-    pairs: &[PairedAlignment],
+    owners: &[Option<usize>],
+    results: &[PairedAlignmentResult],
     idx: &TranscriptomeIndex,
 ) {
-    for (recs, pair) in records.chunks_mut(2).zip(pairs) {
-        if let Some(st) = read_status(&AlignBlocks::from_pair(pair), idx) {
-            for rec in recs {
-                insert_sp(rec, st);
-            }
+    let status: Vec<Option<SpliceStatus>> = results
+        .iter()
+        .map(|r| {
+            let blocks = match r {
+                PairedAlignmentResult::BothMapped(pair) => AlignBlocks::from_pair(pair),
+                PairedAlignmentResult::HalfMapped {
+                    mapped_transcript, ..
+                } => AlignBlocks::from_transcript(mapped_transcript),
+            };
+            read_status(&blocks, idx)
+        })
+        .collect();
+    for (rec, owner) in records.iter_mut().zip(owners) {
+        if let Some(st) = owner.and_then(|i| status[i]) {
+            insert_sp(rec, st);
         }
     }
 }
@@ -1183,12 +1195,25 @@ mod tests {
             output_rank: 0,
         };
         let mut recs = vec![noodles::sam::alignment::RecordBuf::default(); 2];
-        tag_records_pe(&mut recs, &[pair], &idx);
+        let results = [PairedAlignmentResult::BothMapped(Box::new(pair))];
+        tag_records_pe(&mut recs, &[Some(0), Some(0)], &results, &idx);
         for r in &recs {
             assert_eq!(
                 r.data().get(&Tag::new(b's', b'p')),
                 Some(&Value::Character(b'S'))
             );
         }
+        // A single mate carries its own status, the unmapped mate none.
+        let results = [PairedAlignmentResult::HalfMapped {
+            mapped_transcript: aln(&g, 0, &[(1955, 1990)], true),
+            mate1_is_mapped: false,
+        }];
+        let mut recs = vec![noodles::sam::alignment::RecordBuf::default(); 2];
+        tag_records_pe(&mut recs, &[Some(0), None], &results, &idx);
+        assert_eq!(
+            recs[0].data().get(&Tag::new(b's', b'p')),
+            Some(&Value::Character(b'U'))
+        );
+        assert_eq!(recs[1].data().get(&Tag::new(b's', b'p')), None);
     }
 }
