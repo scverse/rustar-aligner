@@ -3611,7 +3611,7 @@ fn align_reads_paired_end<W: AlignmentWriter + ?Sized>(
                         stats.record_alignment(0, max_multimaps);
                         stats.record_unmapped_reason(crate::stats::UnmappedReason::Other);
                         if let Some(ref q) = quant {
-                            q.count_pe_read(&[], &[]);
+                            q.count_pe_read(&[]);
                         }
                         if rules.output_unmapped {
                             // Full original mates for unmapped pairs (STAR convention).
@@ -3757,7 +3757,7 @@ fn align_reads_paired_end<W: AlignmentWriter + ?Sized>(
 
                     // Gene-level quantification (lock-free atomic counts)
                     if let Some(ref q) = quant {
-                        q.count_pe_read(&pair.both_mapped, &results);
+                        q.count_pe_read(&results);
                     }
 
                     // Record junction statistics
