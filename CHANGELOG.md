@@ -42,6 +42,10 @@ Sections commonly used: Features, Bug fixes, Other changes.
     single-end reads.
   - STARsolo classifies a mate-2-only alignment on the strand of STAR's read, the reverse of
     mate 2's own strand, for its gene tags and its counts.
+- STARsolo with the barcode read in mate 1 (`--soloBarcodeMate 1`, `--clip5pNbases`): the
+  records of an unmapped pair under `--outSAMunmapped Within` keep mate 1's clipped barcode
+  bases in SEQ and QUAL, as STAR writes the reads as they were read. 79 records of 50k
+  C. elegans pairs lacked them.
 - The four alignment residuals of DIVERGENCE.md §5 are fixed. On the parity
   suite's yeast (10k and 100k, SE and PE, chimeric, `--outSAMunmapped
   Within`), human chr21 (SE, PE) and fusion runs, alignments, `SJ.out.tab`

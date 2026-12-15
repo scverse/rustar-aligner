@@ -3347,12 +3347,14 @@ fn align_reads_solo_pe<W: AlignmentWriter + ?Sized>(
                                 results.is_empty(),
                                 results.len() <= max_multimaps,
                                 |buffer| {
+                                    // The mates as read, clips included: STAR writes
+                                    // `Read0`/`Qual0` (`ReadAlign_alignBAM.cpp:488-497`).
                                     for record in SamWriter::build_paired_unmapped_records(
                                         &out_read_name,
-                                        &m1_seq,
-                                        &m1_qual,
-                                        &m2_seq,
-                                        &m2_qual,
+                                        &pread.mate1.sequence,
+                                        &pread.mate1.quality,
+                                        &pread.mate2.sequence,
+                                        &pread.mate2.quality,
                                         params,
                                         unmapped_reason
                                             .unwrap_or(crate::stats::UnmappedReason::Other),

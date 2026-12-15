@@ -275,3 +275,47 @@ fn repeat_mate_counts_as_multimapping_in_gene_counts() {
     assert!(genes.contains("N_multimapping\t1\t1\t1"), "{genes}");
     assert!(genes.contains("N_unmapped\t0\t0\t0"), "{genes}");
 }
+
+/// STARsolo, the barcode read being mate 1's first 28 bases.
+fn solo_options<'a>(whitelist: &'a str, extra: &[&'a str]) -> Vec<&'a str> {
+    let mut options = vec![
+        "--soloType",
+        "CB_UMI_Simple",
+        "--soloCBwhitelist",
+        whitelist,
+        "--soloCBmatchWLtype",
+        "Exact",
+        "--soloBarcodeMate",
+        "1",
+        "--clip5pNbases",
+        "28",
+        "0",
+        "--soloCBstart",
+        "1",
+        "--soloCBlen",
+        "16",
+        "--soloUMIstart",
+        "17",
+        "--soloUMIlen",
+        "12",
+        "--soloBarcodeReadLength",
+        "0",
+    ];
+    options.extend(extra);
+    options
+}
+
+const BARCODE: &[u8] = b"AAAACCCCGGGGTTTTACGTACGTACGT";
+
+#[test]
+fn solo_unmapped_pair_keeps_the_barcode_bases() {
+    let mate1 = [BARCODE, &no_mate()].concat();
+    let run = run(
+        &mate1,
+        &no_mate(),
+        &solo_options("None", &["--outSAMunmapped", "Within"]),
+    );
+    assert_eq!(run.records[0][1], "77");
+    assert_eq!(run.records[0][9].as_bytes(), mate1);
+    assert_eq!(run.records[0][10].len(), mate1.len());
+}
