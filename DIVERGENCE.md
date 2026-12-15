@@ -183,6 +183,18 @@ A rustar-aligner extension with no STAR equivalent, off by default (`No`). With 
 
 ---
 
+### 1.10 `--soloCBwhitelist None`: a `CB` tag past the end of the naming list
+
+**What STAR does.** Without a whitelist each feature has its own list of barcodes, all written into the one shared `pSolo.cbWLstr`, so the list left is the last feature processed (`SoloFeatureTypes` order: SJ, GeneFull, Gene, Velocyto). The `CB` tag indexes it with the cell index of the first feature given (`SoloFeature_addBAMtags.cpp:14`). When that feature has more barcodes than the last one, as with `--soloFeatures GeneFull Gene`, the index runs past the end: on mouse chr19 STAR 2.7.11b writes garbage `CB` values, some with newlines, and a BAM that `samtools view` rejects as corrupted.
+
+**What rustar-aligner does.** Names the tag from the same list, so every in-range `CB` is STAR's, and writes `CB:Z:-` for an index past its end. When the index stays in range, the BAM matches STAR's (mouse chr19 with `Gene GeneFull SJ Velocyto` and with `GeneFull` alone).
+
+**Why.** STAR reads out of bounds; there is no output to match.
+
+**Source.** `src/solo/count.rs` (`write_gene_matrix`, `tag_wl`), `src/solo/whitelist.rs` (`barcode_string`).
+
+---
+
 ## 2. Cases where rustar-aligner outperforms STAR
 
 These are not chosen divergences and not bugs: rustar-aligner reports a **higher-scoring, correct** alignment that STAR misses.
