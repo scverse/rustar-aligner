@@ -19,6 +19,7 @@ use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 /// Maximum barcode length representable in a `u64` (32 × 2-bit bases).
 pub const CB_LEN_MAX: usize = 32;
@@ -274,11 +275,68 @@ pub enum CbWhitelist {
         /// Barcode length in bases.
         len: usize,
     },
-    /// `--soloCBwhitelist None`: keep every valid (N-free) barcode as observed.
-    NoWhitelist { len: usize },
+    /// `--soloCBwhitelist None`: every valid (N-free) barcode is a cell. A read's
+    /// index is its barcode's position in `order` (first seen); each feature's
+    /// output whitelist is built from its counted reads ([`Self::feature_list`]).
+    NoWhitelist {
+        len: usize,
+        seen: dashmap::DashMap<u64, u32>,
+        order: Mutex<Vec<u64>>,
+        /// The barcodes `CB` tags are named from: the last feature's whitelist,
+        /// STAR's `pSolo.cbWLstr` once every feature ran.
+        tag_list: OnceLock<Vec<u64>>,
+    },
 }
 
 impl CbWhitelist {
+    /// `--soloCBwhitelist None` for barcodes of `len` bases.
+    pub fn no_whitelist(len: usize) -> Self {
+        Self::NoWhitelist {
+            len,
+            seen: dashmap::DashMap::new(),
+            order: Mutex::new(Vec::new()),
+            tag_list: OnceLock::new(),
+        }
+    }
+
+    /// `--soloCBwhitelist None`: the whitelist of one feature, the barcodes of
+    /// its counted reads (`cbs`, read indices) sorted (STAR rebuilds `cbWL` from
+    /// the feature's `cbReadCountMap`, `SoloFeature_sumThreads.cpp:21-38`), and
+    /// each read index's position in it (`u32::MAX` if absent). `None` for a
+    /// real whitelist.
+    pub fn feature_list(
+        &self,
+        cbs: impl IntoIterator<Item = u32>,
+    ) -> Option<(CbWhitelist, Vec<u32>)> {
+        let Self::NoWhitelist { len, order, .. } = self else {
+            return None;
+        };
+        let order = order.lock().unwrap();
+        let mut sorted: Vec<u64> = cbs.into_iter().map(|i| order[i as usize]).collect();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let index: Vec<u32> = order
+            .iter()
+            .map(|p| sorted.binary_search(p).map_or(u32::MAX, |i| i as u32))
+            .collect();
+        let list = Self::List {
+            orig_index: (0..sorted.len() as u32).collect(),
+            sorted,
+            // No exact counts: nothing is corrected without a whitelist.
+            exact_counts: Vec::new(),
+            len: *len,
+        };
+        Some((list, index))
+    }
+
+    /// `--soloCBwhitelist None`: set the whitelist `CB` tags are named from
+    /// (the first call wins).
+    pub fn set_tag_list(&self, list: &CbWhitelist) {
+        if let (Self::NoWhitelist { tag_list, .. }, Self::List { sorted, .. }) = (self, list) {
+            let _ = tag_list.set(sorted.clone());
+        }
+    }
+
     /// Number of whitelist barcodes (0 for `NoWhitelist`).
     pub fn len(&self) -> usize {
         match self {
@@ -295,7 +353,7 @@ impl CbWhitelist {
     /// Barcode length in bases.
     pub fn barcode_len(&self) -> usize {
         match self {
-            Self::List { len, .. } | Self::NoWhitelist { len } => *len,
+            Self::List { len, .. } | Self::NoWhitelist { len, .. } => *len,
         }
     }
 
@@ -305,7 +363,10 @@ impl CbWhitelist {
             Self::List { sorted, len, .. } => {
                 sorted.get(idx as usize).map(|&p| unpack_barcode(p, *len))
             }
-            Self::NoWhitelist { .. } => None,
+            Self::NoWhitelist { tag_list, len, .. } => tag_list
+                .get()?
+                .get(idx as usize)
+                .map(|&p| unpack_barcode(p, *len)),
         }
     }
 
@@ -498,11 +559,16 @@ impl CbWhitelist {
     pub fn match_cb(&self, cb_seq: &[u8], cb_qual: &[u8], match_type: CbMatchType) -> CbMatch {
         let len = cb_seq.len();
         match self {
-            Self::NoWhitelist { .. } => match pack_barcode(cb_seq) {
-                // No whitelist: every N-free barcode is its own "cell". We
-                // cannot return a stable index without a whitelist, so callers
-                // treat NoWhitelist specially; report NoMatch for N-containing.
-                PackResult::NoN(_) => CbMatch::Exact(0),
+            // No whitelist: every N-free barcode is a cell, whatever the match
+            // type (`SoloReadBarcode_getCBandUMI.cpp:18-28`).
+            Self::NoWhitelist { seen, order, .. } => match pack_barcode(cb_seq) {
+                PackResult::NoN(packed) => {
+                    CbMatch::Exact(*seen.entry(packed).or_insert_with(|| {
+                        let mut order = order.lock().unwrap();
+                        order.push(packed);
+                        (order.len() - 1) as u32
+                    }))
+                }
                 _ => CbMatch::NinCb,
             },
             Self::List { .. } => match pack_barcode(cb_seq) {
@@ -694,6 +760,32 @@ pub fn stats_line(name: &str, value: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn no_whitelist_feature_list_is_the_sorted_barcodes_of_its_reads() {
+        let wl = CbWhitelist::no_whitelist(4);
+        let m = |s: &str| {
+            let seq: Vec<u8> = s.bytes().map(encode_base).collect();
+            wl.match_cb(&seq, b"IIII", CbMatchType::from_str("1MM_multi").unwrap())
+        };
+        // First seen, first numbered; the match type does not matter.
+        let (t, g, a) = (m("TTTT"), m("GGGG"), m("AAAA"));
+        assert_eq!(
+            (t, g, a),
+            (CbMatch::Exact(0), CbMatch::Exact(1), CbMatch::Exact(2))
+        );
+        assert_eq!(m("GGGG"), CbMatch::Exact(1));
+        assert_eq!(m("ANAA"), CbMatch::NinCb);
+        // A feature that counted reads of TTTT and AAAA only.
+        let (list, index) = wl.feature_list([0, 2, 0]).unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list.barcode_string(0).unwrap(), "AAAA");
+        assert_eq!(index, [1, u32::MAX, 0]);
+        // CB tags are named from the list once set.
+        assert_eq!(wl.barcode_string(0), None);
+        wl.set_tag_list(&list);
+        assert_eq!(wl.barcode_string(1).unwrap(), "TTTT");
+    }
+
     use super::*;
     use std::io::Write;
     use tempfile::NamedTempFile;

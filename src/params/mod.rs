@@ -2914,17 +2914,6 @@ impl Parameters {
                     ),
                 ));
             }
-            // A whitelist is required for any correction beyond None (SmartSeq
-            // has no cell barcodes at all, so the rule does not apply).
-            if params.solo_type != SoloType::SmartSeq
-                && params.solo_cb_whitelist_none()
-                && params.solo_cb_match_wl_type != "Exact"
-            {
-                return Err(command.error(
-                    ErrorKind::InvalidValue,
-                    "--soloCBwhitelist None requires --soloCBmatchWLtype Exact (no correction possible without a whitelist)",
-                ));
-            }
         }
 
         // WASP SAMtag mode requires a VCF of heterozygous SNVs; fold the vW bit

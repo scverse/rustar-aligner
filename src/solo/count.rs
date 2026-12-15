@@ -1204,7 +1204,8 @@ fn knee_cr22(umis_desc: &[u64], n_expected: usize, max_pct: f64, max_min_ratio: 
     }
     let idx = ((n_expected as f64 * (1.0 - max_pct)).round() as usize).min(umis_desc.len() - 1);
     let robust_max = umis_desc[idx] as f64;
-    (robust_max / max_min_ratio).ceil() as u64
+    // `int(round(nUMImax/maxMinRatio))`, at least 1 (`SoloFeature_cellFiltering.cpp:50-53`).
+    ((robust_max / max_min_ratio).round() as u64).max(1)
 }
 
 /// Whitelist indices of called cells (sorted ascending) per `--soloCellFilter`.
@@ -1498,7 +1499,6 @@ fn emptydrops_called(
 }
 
 /// Write the raw gene-count matrix + `Summary.csv` for a finished solo run.
-/// Only `Barcodes.stats` (with a warning) when there is no explicit whitelist.
 pub fn write_gene_matrix(
     ctx: &SoloContext,
     params: &crate::params::Parameters,
@@ -1508,12 +1508,6 @@ pub fn write_gene_matrix(
 ) -> Result<(), Error> {
     // STAR writes it before any feature (`Solo.cpp:53-64`).
     write_barcode_stats(ctx, params)?;
-    let CbWhitelist::List { sorted, .. } = &ctx.whitelist else {
-        log::warn!(
-            "STARsolo: --soloCBwhitelist None matrix output is not yet supported (Phase 14.4); skipping matrix"
-        );
-        return Ok(());
-    };
 
     let method: UmiDedup = params
         .solo_umi_dedup
@@ -1599,12 +1593,41 @@ pub fn write_gene_matrix(
 
     // The Gene feature's called cells, which Velocyto's filtered matrices use.
     let mut gene_called: Option<Vec<u32>> = None;
+    // `--soloCBwhitelist None`: the whitelist `CB` tags are named from, the one
+    // STAR processes last (`SoloFeatureTypes` order: SJ, GeneFull, Gene,
+    // Velocyto), as all features share `pSolo.cbWLstr`.
+    let mut tag_wl: Option<CbWhitelist> = None;
 
     // One {prefix}{soloOutFileNames[0]}<feature>/{raw,filtered}/ per feature.
     for (fi, (feature, recorder)) in ctx.features.iter().zip(&ctx.recorders).enumerate() {
         let feature_dir = params.output_path(&format!("{solo_dir}{}/", feature.dir_name()));
         let raw_dir = feature_dir.join("raw");
         std::fs::create_dir_all(&raw_dir).map_err(|e| Error::io(e, &raw_dir))?;
+
+        // `--soloCBwhitelist None`: the feature's own whitelist, the barcodes of
+        // its counted reads, which are renumbered into it.
+        let mut feature_wl = {
+            let mut records = recorder.records.lock().unwrap();
+            let mut multi_gene = recorder.multi_gene.lock().unwrap();
+            let cbs = records
+                .iter()
+                .map(|r| r.cb)
+                .chain(multi_gene.iter().map(|r| r.cb));
+            ctx.whitelist.feature_list(cbs).map(|(wl, index)| {
+                records.iter_mut().for_each(|r| r.cb = index[r.cb as usize]);
+                multi_gene
+                    .iter_mut()
+                    .for_each(|r| r.cb = index[r.cb as usize]);
+                // A no-feature read of a barcode the feature has no other read of
+                // is skipped (`SoloReadFeature_inputRecords.cpp:43-47`).
+                recorder.no_feature.lock().unwrap().retain_mut(|r| {
+                    r.cb = index[r.cb as usize];
+                    r.cb != u32::MAX
+                });
+                wl
+            })
+        };
+        let wl = feature_wl.as_ref().unwrap_or(&ctx.whitelist);
 
         // Stream the deduplicated counts into a shared temp body, then finalize
         // the raw matrix (and the filtered one below) from it.
@@ -1627,18 +1650,13 @@ pub fn write_gene_matrix(
             &params.solo_out_format_features_gene_field3,
             gzip,
         )?;
-        write_barcodes(
-            &raw_dir.join(&barcodes_name),
-            &ctx.whitelist,
-            sorted.len(),
-            gzip,
-        )?;
+        write_barcodes(&raw_dir.join(&barcodes_name), wl, wl.len(), gzip)?;
         finalize_matrix(
             &body,
             &raw_dir.join(&matrix_name),
             gzip,
             n_genes,
-            sorted.len(),
+            wl.len(),
             mstats.nnz,
             None,
         )?;
@@ -1646,7 +1664,7 @@ pub fn write_gene_matrix(
             "STARsolo: wrote {}/raw matrix ({} genes × {} barcodes, {} entries){}",
             feature.dir_name(),
             n_genes,
-            sorted.len(),
+            wl.len(),
             mstats.nnz,
             if gzip { " [gzip]" } else { "" },
         );
@@ -1661,11 +1679,7 @@ pub fn write_gene_matrix(
                 .collect();
             let path = feature_dir.join("CellReads.stats");
             let text = cell_stats.lock().unwrap().render(
-                |cb| {
-                    ctx.whitelist
-                        .barcode_string(cb)
-                        .unwrap_or_else(|| cb.to_string())
-                },
+                |cb| wl.barcode_string(cb).unwrap_or_else(|| cb.to_string()),
                 &umi_gene,
             );
             std::fs::write(&path, text).map_err(|e| Error::io(e, &path))?;
@@ -1709,7 +1723,7 @@ pub fn write_gene_matrix(
                 &params.solo_out_format_features_gene_field3,
                 gzip,
             )?;
-            write_barcodes_subset(&filt_dir.join(&barcodes_name), &ctx.whitelist, &cbs, gzip)?;
+            write_barcodes_subset(&filt_dir.join(&barcodes_name), wl, &cbs, gzip)?;
             let fnnz = finalize_matrix(
                 &body,
                 &filt_dir.join(&matrix_name),
@@ -1759,7 +1773,7 @@ pub fn write_gene_matrix(
                 &raw_dir,
                 &matrix_name,
                 n_genes,
-                sorted.len(),
+                wl.len(),
                 gzip,
             )?;
             log::info!(
@@ -1829,6 +1843,10 @@ pub fn write_gene_matrix(
                 feature.dir_name()
             );
         }
+        // GeneFull comes before Gene in STAR's order.
+        if tag_wl.is_none() || *feature == crate::solo::SoloFeature::Gene {
+            tag_wl = feature_wl.take().or(tag_wl);
+        }
     }
 
     // Transcript3p: rows are transcripts, columns are clusters rather than
@@ -1888,12 +1906,6 @@ pub fn write_gene_matrix(
         write_file(&sj_dir.join(&features_name), gzip, |w| {
             sjs.write_sj_lines(w, genome, params).map(|_| ())
         })?;
-        write_barcodes(
-            &sj_dir.join(&barcodes_name),
-            &ctx.whitelist,
-            sorted.len(),
-            gzip,
-        )?;
         let umi_len = params.solo_umi_len as usize;
         // STAR's per-line filters (`SoloReadFeature_inputRecords.cpp:23-104`),
         // counted only for a junction with a row: STAR skips the others first.
@@ -1902,6 +1914,18 @@ pub fn write_gene_matrix(
             unique: mut sj_records,
             multi,
         } = std::mem::take(&mut *ctx.sj_records.lock().unwrap());
+        // `--soloCBwhitelist None`: the barcodes of the junction reads.
+        let sj_wl = ctx
+            .whitelist
+            .feature_list(sj_records.iter().map(|r| r.cb))
+            .map(|(wl, index)| {
+                for r in &mut sj_records {
+                    r.cb = index[r.cb as usize];
+                }
+                wl
+            });
+        let wl = sj_wl.as_ref().unwrap_or(&ctx.whitelist);
+        write_barcodes(&sj_dir.join(&barcodes_name), wl, wl.len(), gzip)?;
         let mut dropped_one_exact = 0u64;
         sj_records.retain(|r| {
             let keep = cb_passes_one_exact(one_exact, &exact_counts, r.cb);
@@ -1930,13 +1954,13 @@ pub fn write_gene_matrix(
             umi_len,
             &sj_dir.join(&matrix_name),
             order.len(),
-            sorted.len(),
+            wl.len(),
             gzip,
         )?;
         log::info!(
             "STARsolo: wrote SJ/raw matrix ({} junctions × {} barcodes, {} entries)",
             order.len(),
-            sorted.len(),
+            wl.len(),
             sj_counts.nnz,
         );
         {
@@ -1965,16 +1989,10 @@ pub fn write_gene_matrix(
             &params.solo_out_format_features_gene_field3,
             gzip,
         )?;
-        write_barcodes(
-            &velo_dir.join(&barcodes_name),
-            &ctx.whitelist,
-            sorted.len(),
-            gzip,
-        )?;
         // Cells and UMIs come from the Gene feature's readInfo, which UMI
         // collapsing of that feature filled above.
         let records = std::mem::take(&mut *ctx.velocyto_records.lock().unwrap());
-        let counts = {
+        let mut counts = {
             let gene_info = ctx
                 .gene_read_info()
                 .expect("Velocyto keeps the Gene feature's readInfo")
@@ -1982,12 +2000,32 @@ pub fn write_gene_matrix(
                 .unwrap();
             count_velocyto(&records, &gene_info, &ctx.gene_model)
         };
+        // `--soloCBwhitelist None`: Velocyto's whitelist is the barcodes of its
+        // reads, and STAR indexes it with the Gene feature's cells
+        // (`SoloFeature_countVelocyto.cpp:33-40`), so a Gene cell `i` is
+        // Velocyto's `i`-th barcode. It is the last whitelist, naming `CB` tags.
+        let velo_wl = ctx.whitelist.feature_list(records.cells()).map(|(wl, _)| {
+            // shortcut: STAR reads past its arrays for a Gene cell beyond
+            // Velocyto's barcodes; dropped here.
+            counts.retain(|&(cb, _, _)| (cb as usize) < wl.len());
+            ctx.whitelist.set_tag_list(&wl);
+            wl
+        });
+        let wl = velo_wl.as_ref().unwrap_or(&ctx.whitelist);
+        let detected = |cb: u32| {
+            if velo_wl.is_some() {
+                (cb as usize) < wl.len()
+            } else {
+                records.detected(cb)
+            }
+        };
+        write_barcodes(&velo_dir.join(&barcodes_name), wl, wl.len(), gzip)?;
         let nnz = write_velocyto_matrices(
             &counts,
             |cb| Some(cb + 1),
             &velo_dir,
             n_genes,
-            sorted.len(),
+            wl.len(),
             gzip,
         )?;
         log::info!(
@@ -2021,7 +2059,7 @@ pub fn write_gene_matrix(
             let mut cells: Vec<u32> = gene_cells
                 .iter()
                 .copied()
-                .filter(|&cb| records.detected(cb))
+                .filter(|&cb| detected(cb))
                 .collect();
             cells.sort_unstable();
             // No detected cell: STAR writes no filtered matrices
@@ -2043,7 +2081,7 @@ pub fn write_gene_matrix(
                 &params.solo_out_format_features_gene_field3,
                 gzip,
             )?;
-            write_barcodes_subset(&filt_dir.join(&barcodes_name), &ctx.whitelist, &cells, gzip)?;
+            write_barcodes_subset(&filt_dir.join(&barcodes_name), wl, &cells, gzip)?;
             let fnnz = write_velocyto_matrices(
                 &counts,
                 |cb| column.get(&cb).copied(),
@@ -2058,6 +2096,9 @@ pub fn write_gene_matrix(
                 fnnz[0],
             );
         }
+    }
+    if let Some(wl) = &tag_wl {
+        ctx.whitelist.set_tag_list(wl);
     }
     Ok(())
 }
@@ -3155,6 +3196,10 @@ mod tests {
         assert_eq!(thr, 100);
         let cells = umis.iter().filter(|&&u| u >= thr).count();
         assert_eq!(cells, 100); // the 100 real cells, none of the ambient tail
+        // STAR rounds nUMImax/maxMinRatio, and the threshold is at least 1.
+        assert_eq!(knee_cr22(&[11], 3000, 0.99, 10.0), 1);
+        assert_eq!(knee_cr22(&[15], 3000, 0.99, 10.0), 2);
+        assert_eq!(knee_cr22(&[4], 3000, 0.99, 10.0), 1);
     }
 
     fn umi(s: &str) -> u64 {

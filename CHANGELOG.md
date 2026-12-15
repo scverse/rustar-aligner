@@ -13,6 +13,16 @@ Sections commonly used: Features, Bug fixes, Other changes.
 
 ### Bug fixes
 
+- STARsolo `--soloCBwhitelist None` writes the count matrices, as STAR does: each feature's
+  barcodes are those of its counted reads, sorted, and `Velocyto` and the `CB` tag follow STAR's
+  use of the last feature's list (Velocyto's cells are the Gene feature's indices). Any
+  `--soloCBmatchWLtype` is accepted, as nothing is corrected, and the CB+UMI Q30 is STAR's
+  `-nan`. On mouse chr19 (`Gene GeneFull SJ Velocyto`, sorted BAM with `CB`/`UB`), every file of
+  `Solo.out` and every BAM record match STAR; only `Barcodes.stats` was written before.
+- STARsolo `--soloCellFilter CellRanger2.2` (the default) and `EmptyDrops_CR`: the UMI threshold
+  of the simple cell calling is STAR's `round(nUMImax / maxMinRatio)`, at least 1; it was rounded
+  up, so a robust maximum of 11 UMIs, for one, called cells from 2 UMIs where STAR calls them
+  from 1.
 - A pair with one aligned mate is no longer reported as one unique location. Single-mate
   alignments now compete with pairs for the score range, the primary and `NH`, and pass the
   same `mappedFilter` and `--outFilterMultimapNmax` checks: a mate in a 3-copy repeat gets
