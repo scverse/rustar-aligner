@@ -16,7 +16,7 @@ use crate::solo::{SoloContext, SoloCountRecord};
 // on packed integers (u64 UMIs, u32 gene/cell ids) on the per-cell UMI-dedup hot
 // path, where SipHash is ~3-5x slower and buys nothing. Output is unchanged —
 // results are sorted before emission, and FxHash is deterministic.
-use rustc_hash::FxHashMap as HashMap;
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::io::{BufRead, BufReader, Write as _};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -490,6 +490,9 @@ pub struct MatrixStats {
     pub dropped_one_exact: u64,
     /// 1MM_multi reads whose posterior picked no barcode (`noTooManyWLmatches`).
     pub dropped_posterior: u64,
+    /// Per cell, the UMIs whose gene-ambiguous reads `--soloMultiMappers`
+    /// skips ([`unique_umi_keys`]); filled only when `keep_umis` is set.
+    pub cell_umis: HashMap<u32, HashSet<u64>>,
 }
 
 /// Stream the per-cell deduplicated counts into a plain temporary MatrixMarket
@@ -506,6 +509,7 @@ fn build_matrix_body(
     pseudocount: f64,
     dir: &Path,
     read_info_slot: Option<&std::sync::Mutex<Vec<crate::solo::ReadInfo>>>,
+    keep_umis: bool,
 ) -> Result<(tempfile::NamedTempFile, MatrixStats), Error> {
     let record_read_info = read_info_slot.is_some();
     let mut body_tmp = tempfile::Builder::new()
@@ -514,6 +518,7 @@ fn build_matrix_body(
         .map_err(|e| Error::io(e, dir))?;
     let mut nnz = 0usize;
     let mut cell_stats: Vec<CellStat> = Vec::new();
+    let mut cell_umis: HashMap<u32, HashSet<u64>> = HashMap::default();
     let (unique_reads, dropped_one_exact);
     let mut dropped_posterior = 0u64;
 
@@ -565,12 +570,14 @@ fn build_matrix_body(
         // run it in parallel and emit the pre-formatted bodies sequentially in CB
         // order. This keeps the matrix byte-identical to the serial version.
         struct CellOut {
+            cb: u32,
             body: Vec<u8>,
             stat: Option<CellStat>,
             genes: Vec<u32>,
             /// `(read index, readInfo entry)` for this cell's reads, when the
             /// `CB`/`UB` SAM tags asked for STAR's readInfo.
             read_info: Vec<(u32, crate::solo::ReadInfo)>,
+            umis: HashSet<u64>,
         }
         let cell_outs: Vec<CellOut> = bounds
             .par_iter()
@@ -592,6 +599,11 @@ fn build_matrix_body(
                 // cannot go through the shared filter-then-dedup path below.
                 let mut cell_entries = cell_feature_counts(&umi_genes, filtering, method, umi_len);
                 cell_entries.sort_unstable_by_key(|&(g, _)| g);
+                let umis = if keep_umis {
+                    unique_umi_keys(&umi_genes, filtering, umi_len)
+                } else {
+                    HashSet::default()
+                };
 
                 // STAR's readInfo: every read counted for this cell records the
                 // cell it landed in and the UMI it collapsed onto
@@ -639,10 +651,12 @@ fn build_matrix_body(
                     n_genes,
                 });
                 CellOut {
+                    cb,
                     body: cbody,
                     stat,
                     genes,
                     read_info,
+                    umis,
                 }
             })
             .collect();
@@ -675,6 +689,9 @@ fn build_matrix_body(
             if let Some(s) = co.stat {
                 cell_stats.push(s);
             }
+            if !co.umis.is_empty() {
+                cell_umis.insert(co.cb, co.umis);
+            }
             if let Some(info) = info_guard.as_mut() {
                 for (read_index, entry) in co.read_info {
                     if let Some(slot) = info.get_mut(read_index as usize) {
@@ -695,6 +712,7 @@ fn build_matrix_body(
             unique_reads,
             dropped_one_exact,
             dropped_posterior,
+            cell_umis,
         },
     ))
 }
@@ -800,83 +818,142 @@ impl MultiMethod {
     }
 }
 
-/// Distribute one cell's gene-ambiguous molecules across their gene sets and add
-/// to the unique counts `u`, returning the combined (unique + multi) per-gene
-/// counts. `molecules` is one gene set per deduplicated multi-gene UMI.
+/// The UMIs STAR's `umiGeneMapCount` holds once a cell's unique-gene reads are
+/// collapsed; a gene-ambiguous UMI among them is not counted
+/// (`SoloFeature_collapseUMIall.cpp:306-317`). The map is filled only under
+/// `--soloUMIfiltering`: with the raw UMIs for `MultiGeneUMI` and
+/// `MultiGeneUMI_All` (`:57-90`), with each gene's 1MM_CR-corrected UMIs for
+/// `MultiGeneUMI_CR` (`:145`), so a UMI folded into another is not in it.
+fn unique_umi_keys(
+    umi_genes: &HashMap<u64, HashMap<u32, u32>>,
+    filtering: UmiFiltering,
+    umi_len: usize,
+) -> HashSet<u64> {
+    match filtering {
+        UmiFiltering::None => HashSet::default(),
+        UmiFiltering::MultiGeneUmiCr => {
+            let mut gene_umis: HashMap<u32, HashMap<u64, u32>> = HashMap::default();
+            for (&umi, genes) in umi_genes {
+                for (&gene, &rc) in genes {
+                    *gene_umis.entry(gene).or_default().entry(umi).or_insert(0) += rc;
+                }
+            }
+            gene_umis
+                .values()
+                .flat_map(|umis| cellranger_1mm_map(umis, umi_len).into_values())
+                .collect()
+        }
+        UmiFiltering::MultiGeneUmi | UmiFiltering::MultiGeneUmiAll => {
+            umi_genes.keys().copied().collect()
+        }
+    }
+}
+
+/// One cell's gene-ambiguous molecules, as STAR builds `umiGenes`
+/// (`SoloFeature_collapseUMIall.cpp:289-343`): one per raw UMI, ascending, not
+/// 1MM-collapsed, holding the genes that every read of the UMI maps to. A UMI
+/// in `skip` ([`unique_umi_keys`]) is left out, and so is one whose reads have
+/// no gene in common (it adds nothing to any method). `recs` are in read
+/// order.
+///
+/// A molecule's genes are in the order STAR walks its `geneReadCount`, a
+/// libstdc++ `unordered_map` made once per cell and cleared per UMI, filled
+/// read by read, gene-ascending: the methods sum a molecule's genes in that
+/// order.
+fn cell_molecules(recs: &[&crate::solo::MultiGeneRecord], skip: &HashSet<u64>) -> Vec<Vec<u32>> {
+    let mut recs: Vec<&crate::solo::MultiGeneRecord> = recs
+        .iter()
+        .copied()
+        .filter(|r| !skip.contains(&r.umi))
+        .collect();
+    recs.sort_by_key(|r| r.umi); // stable: by UMI, then read, as STAR's sort
+    let mut gene_order = crate::solo::libstdcxx_hash::StdUnorderedKeys::new();
+    let mut out = Vec::new();
+    for reads in recs.chunk_by(|a, b| a.umi == b.umi) {
+        gene_order.clear();
+        let mut n_reads: HashMap<u32, usize> = HashMap::default();
+        for r in reads {
+            for &g in &r.genes {
+                gene_order.insert(u64::from(g));
+                *n_reads.entry(g).or_insert(0) += 1;
+            }
+        }
+        let genes: Vec<u32> = gene_order
+            .iter()
+            .map(|g| g as u32)
+            .filter(|g| n_reads[g] == reads.len())
+            .collect();
+        if !genes.is_empty() {
+            out.push(genes);
+        }
+    }
+    out
+}
+
+/// Distribute one cell's gene-ambiguous molecules (from [`cell_molecules`])
+/// across their genes, given the cell's unique counts `u`. Returns STAR's
+/// `countMatMult` column for `method`: the multi part only, for every gene of
+/// a molecule, gene-ascending; the writer adds the unique count
+/// (`SoloFeature_collapseUMIall.cpp:361-533`, `SoloFeature_outputResults.cpp:181-216`).
+///
+/// A molecule's genes are summed in its own order ([`cell_molecules`]).
 fn distribute_multi(
     method: MultiMethod,
     u: &HashMap<u32, f64>,
     molecules: &[Vec<u32>],
-) -> HashMap<u32, f64> {
-    let mut out = u.clone();
-    let unit = |s: &[u32]| 1.0 / s.len() as f64;
+) -> Vec<(u32, f64)> {
+    let genes: std::collections::BTreeSet<u32> = molecules.iter().flatten().copied().collect();
     let get = |m: &HashMap<u32, f64>, g: u32| m.get(&g).copied().unwrap_or(0.0);
-    match method {
-        MultiMethod::Uniform => {
+    let gu: HashMap<u32, f64> = genes.iter().map(|&g| (g, get(u, g))).collect();
+    let zero = || -> HashMap<u32, f64> { genes.iter().map(|&g| (g, 0.0)).collect() };
+    let mut uniform = zero();
+    for s in molecules {
+        for g in s {
+            *uniform.get_mut(g).unwrap() += 1.0 / s.len() as f64;
+        }
+    }
+    let out = match method {
+        MultiMethod::Uniform => uniform,
+        MultiMethod::Rescue => {
+            let mut out = zero();
             for s in molecules {
-                let w = unit(s);
-                for &g in s {
-                    *out.entry(g).or_insert(0.0) += w;
+                let norm: f64 = s.iter().map(|g| uniform[g] + gu[g]).sum();
+                if norm == 0.0 {
+                    continue;
+                }
+                let norm = 1.0 / norm;
+                for g in s {
+                    *out.get_mut(g).unwrap() += (uniform[g] + gu[g]) * norm;
                 }
             }
+            out
         }
         MultiMethod::PropUnique => {
+            let mut out = zero();
             for s in molecules {
-                let total: f64 = s.iter().map(|&g| get(u, g)).sum();
-                for &g in s {
-                    let w = if total > 0.0 {
-                        get(u, g) / total
+                let norm: f64 = s.iter().map(|g| gu[g]).sum();
+                for g in s {
+                    *out.get_mut(g).unwrap() += if norm == 0.0 {
+                        1.0 / s.len() as f64
                     } else {
-                        unit(s)
+                        gu[g] * (1.0 / norm)
                     };
-                    *out.entry(g).or_insert(0.0) += w;
                 }
             }
-        }
-        MultiMethod::Rescue => {
-            // Weights = unique counts + a uniform spread of the multi molecules.
-            let mut unif: HashMap<u32, f64> = HashMap::default();
-            for s in molecules {
-                let w = unit(s);
-                for &g in s {
-                    *unif.entry(g).or_insert(0.0) += w;
-                }
-            }
-            for s in molecules {
-                let total: f64 = s.iter().map(|&g| get(u, g) + get(&unif, g)).sum();
-                for &g in s {
-                    let w = if total > 0.0 {
-                        (get(u, g) + get(&unif, g)) / total
-                    } else {
-                        unit(s)
-                    };
-                    *out.entry(g).or_insert(0.0) += w;
-                }
-            }
+            out
         }
         MultiMethod::Em => {
-            // STAR's gEem (`SoloFeature_collapseUMIall.cpp`): start from the
-            // unique counts plus the uniform spread; each round zeroes the
-            // previous estimate's values below 0.01, then gives every molecule to
-            // its genes in proportion to that estimate. It stops once no gene
-            // moved by 0.01, or after 101 rounds, and keeps that round's estimate,
-            // which can still hold values below 0.01.
-            let genes: std::collections::BTreeSet<u32> =
-                molecules.iter().flatten().copied().collect();
-            let mut old: HashMap<u32, f64> = genes.iter().map(|&g| (g, 0.0)).collect();
-            for s in molecules {
-                let w = unit(s);
-                for &g in s {
-                    *old.get_mut(&g).unwrap() += w;
-                }
-            }
-            for (&g, v) in &mut old {
-                *v += get(u, g);
-            }
+            // Start from the unique counts plus the uniform spread; each round
+            // zeroes the previous estimate's values below 0.01, then gives every
+            // molecule to its genes in proportion to that estimate. It stops
+            // once no gene moved by 0.01, or after 101 rounds, and keeps that
+            // round's estimate, which can still hold values below 0.01.
+            let mut old: HashMap<u32, f64> =
+                genes.iter().map(|&g| (g, uniform[&g] + gu[&g])).collect();
             let mut iter = 0u32;
             let new = loop {
                 iter += 1;
-                let mut new: HashMap<u32, f64> = genes.iter().map(|&g| (g, get(u, g))).collect();
+                let mut new = gu.clone();
                 for v in old.values_mut() {
                     if *v < 0.01 {
                         *v = 0.0;
@@ -897,15 +974,41 @@ fn distribute_multi(
                 }
                 old = new;
             };
-            // STAR keeps the multi part (gEem - gEu) and adds the unique count
-            // back when it writes the matrix.
-            for g in genes {
-                let ug = get(u, g);
-                out.insert(g, ug + (new[&g] - ug));
-            }
+            new.into_iter().map(|(g, v)| (g, v - gu[&g])).collect()
         }
-    }
+    };
+    let mut out: Vec<(u32, f64)> = out.into_iter().collect();
+    out.sort_unstable_by_key(|&(g, _)| g);
     out
+}
+
+/// One cell's `UniqueAndMult` rows: STAR's merge of the gene-ascending unique
+/// counts and multi parts (`SoloFeature_outputResults.cpp:181-216`). A unique
+/// count alone is written as an integer, a multi part as a double (a zero
+/// included), both as their sum.
+fn merge_rows(unique: &[(u32, f64)], mult: &[(u32, f64)]) -> Vec<(u32, String)> {
+    let (mut i, mut j) = (0, 0);
+    let mut rows = Vec::with_capacity(unique.len() + mult.len());
+    while i < unique.len() || j < mult.len() {
+        let g1 = unique.get(i).map_or(u32::MAX, |e| e.0);
+        let g2 = mult.get(j).map_or(u32::MAX, |e| e.0);
+        rows.push(match g1.cmp(&g2) {
+            std::cmp::Ordering::Less => {
+                i += 1;
+                (g1, (unique[i - 1].1 as u64).to_string())
+            }
+            std::cmp::Ordering::Greater => {
+                j += 1;
+                (g2, fmt_real(mult[j - 1].1))
+            }
+            std::cmp::Ordering::Equal => {
+                i += 1;
+                j += 1;
+                (g1, fmt_real(unique[i - 1].1 + mult[j - 1].1))
+            }
+        });
+    }
+    rows
 }
 
 /// Format a real matrix value as STAR's `ostream << double` does
@@ -917,14 +1020,13 @@ fn fmt_real(v: f64) -> String {
 /// Write the `UniqueAndMult-<method>.mtx` matrices (real-valued) for the
 /// `--soloMultiMappers` methods. Re-reads the raw matrix body (per-cell unique
 /// counts, cb-ascending) and merges each cell with its gene-ambiguous molecules
-/// (deduplicated by UMI, gene set = union). Cells present only in multi records
-/// (no unique gene) are counted too. STAR keeps the intersection of the genes
-/// of a UMI's reads and, with `--soloUMIfiltering`, skips UMIs already counted
-/// unique (`SoloFeature_collapseUMIall.cpp:289-340`); see DIVERGENCE.md §5.
+/// ([`cell_molecules`], skipping the cell's `cell_umis`). Cells present only in
+/// multi records (no unique gene) are counted too.
 #[allow(clippy::too_many_arguments)]
 fn build_multi_matrices(
     raw_body: &tempfile::NamedTempFile,
     multi_records: &[crate::solo::MultiGeneRecord],
+    cell_umis: &HashMap<u32, HashSet<u64>>,
     methods: &[MultiMethod],
     dir: &Path,
     matrix_name: &str,
@@ -937,7 +1039,7 @@ fn build_multi_matrices(
     }
     use rayon::prelude::*;
     let mut multi: Vec<&crate::solo::MultiGeneRecord> = multi_records.iter().collect();
-    multi.par_sort_unstable_by_key(|r| r.cb);
+    multi.par_sort_by_key(|r| r.cb); // stable: each cell's records stay in read order
 
     // Per-method temp body + entry count.
     let mut bodies: Vec<tempfile::NamedTempFile> = Vec::new();
@@ -951,21 +1053,13 @@ fn build_multi_matrices(
     }
     let mut nnz = vec![0usize; methods.len()];
 
-    // Gather one cell's multi molecules (gene sets, one per deduped UMI).
-    let cell_molecules = |cb: u32, mptr: &mut usize| -> Vec<Vec<u32>> {
-        let mut by_umi: HashMap<u64, std::collections::BTreeSet<u32>> = HashMap::default();
+    let no_skip = HashSet::default();
+    let molecules_of = |cb: u32, mptr: &mut usize| -> Vec<Vec<u32>> {
+        let start = *mptr;
         while *mptr < multi.len() && multi[*mptr].cb == cb {
-            let r = multi[*mptr];
-            by_umi
-                .entry(r.umi)
-                .or_default()
-                .extend(r.genes.iter().copied());
             *mptr += 1;
         }
-        by_umi
-            .into_values()
-            .map(|s| s.into_iter().collect())
-            .collect()
+        cell_molecules(&multi[start..*mptr], cell_umis.get(&cb).unwrap_or(&no_skip))
     };
 
     {
@@ -985,16 +1079,12 @@ fn build_multi_matrices(
                          mptr: &mut usize,
                          nnz: &mut [usize]|
          -> Result<(), Error> {
-            let mols = cell_molecules(cb, mptr);
+            let mols = molecules_of(cb, mptr);
+            let mut unique: Vec<(u32, f64)> = u.iter().map(|(&g, &c)| (g, c)).collect();
+            unique.sort_unstable_by_key(|&(g, _)| g);
             for (k, &m) in methods.iter().enumerate() {
-                // Every gene of the cell's unique counts or of a multi-gene
-                // molecule is written, a zero included (STAR's outputResults
-                // walks both lists without testing the value).
-                let mut entries: Vec<(u32, f64)> =
-                    distribute_multi(m, u, &mols).into_iter().collect();
-                entries.sort_unstable_by_key(|&(g, _)| g);
-                for (g, v) in entries {
-                    writeln!(writers[k], "{} {} {}", g + 1, cb + 1, fmt_real(v))
+                for (g, v) in merge_rows(&unique, &distribute_multi(m, u, &mols)) {
+                    writeln!(writers[k], "{} {} {}", g + 1, cb + 1, v)
                         .map_err(|e| Error::io(e, dir))?;
                     nnz[k] += 1;
                 }
@@ -1619,6 +1709,8 @@ pub fn write_gene_matrix(
             // The feature's readInfo, if it keeps one: the first feature for
             // the CB/UB tags, Gene for Velocyto (`ParametersSolo.cpp:418-436`).
             ctx.read_info[fi].as_ref(),
+            // The skip set of `--soloMultiMappers` exists only under filtering.
+            !multi_methods.is_empty() && filtering != UmiFiltering::None,
         )?;
         write_features(
             &raw_dir.join(&features_name),
@@ -1734,27 +1826,28 @@ pub fn write_gene_matrix(
             // 1MM_multi barcodes: the same posterior as unique-gene reads; a
             // barcode it cannot pick is `noTooManyWLmatches`. oneExact applies
             // to single corrections only.
-            let (pending, mut resolved): (Vec<_>, Vec<_>) = std::mem::take(&mut *mg)
-                .into_iter()
-                .partition(|r| !r.candidates.is_empty());
-            let before = resolved.len();
-            resolved.retain(|r| cb_passes_one_exact(one_exact, &exact_counts, r.cb));
-            multi_dropped = (before - resolved.len()) as u64;
-            for mut r in pending {
-                match resolve_multi_cb(&r.candidates, &exact_counts, pseudocount) {
-                    Some(cb) => {
-                        r.cb = cb;
-                        r.candidates.clear();
-                        resolved.push(r);
-                    }
-                    None => multi_posterior += 1,
+            // Resolved in place: the records stay in read order, which the
+            // gene order of a multi-gene UMI depends on (`cell_molecules`).
+            mg.retain_mut(|r| {
+                if r.candidates.is_empty() {
+                    let keep = cb_passes_one_exact(one_exact, &exact_counts, r.cb);
+                    multi_dropped += u64::from(!keep);
+                    return keep;
                 }
-            }
-            *mg = resolved;
+                if let Some(cb) = resolve_multi_cb(&r.candidates, &exact_counts, pseudocount) {
+                    r.cb = cb;
+                    r.candidates.clear();
+                    true
+                } else {
+                    multi_posterior += 1;
+                    false
+                }
+            });
             multi_counted = mg.len() as u64;
             build_multi_matrices(
                 &body,
                 &mg,
+                &mstats.cell_umis,
                 &multi_methods,
                 &raw_dir,
                 &matrix_name,
@@ -3030,29 +3123,21 @@ mod tests {
     #[test]
     fn distribute_multi_methods() {
         // Unique counts: gene 0 has 4, gene 1 has none. One ambiguous molecule
-        // maps to {0,1}.
+        // maps to {0,1}. The multi part comes back alone, gene-ascending.
         let u: HashMap<u32, f64> = [(0u32, 4.0)].into_iter().collect();
         let mols = vec![vec![0u32, 1u32]];
+        let run = |m, u: &HashMap<u32, f64>| distribute_multi(m, u, &mols);
 
-        // Uniform: +0.5 to each gene in the set.
-        let uni = distribute_multi(MultiMethod::Uniform, &u, &mols);
-        assert!((uni[&0] - 4.5).abs() < 1e-9);
-        assert!((uni[&1] - 0.5).abs() < 1e-9);
-
-        // PropUnique: all weight to gene 0 (gene 1 has 0 unique) → 5 / 0.
-        let pu = distribute_multi(MultiMethod::PropUnique, &u, &mols);
-        assert!((pu[&0] - 5.0).abs() < 1e-9);
-        assert!(pu.get(&1).copied().unwrap_or(0.0).abs() < 1e-9);
-
+        // Uniform: 0.5 to each gene in the set.
+        assert_eq!(run(MultiMethod::Uniform, &u), [(0, 0.5), (1, 0.5)]);
+        // PropUnique: all weight to gene 0; gene 1 keeps a zero row.
+        assert_eq!(run(MultiMethod::PropUnique, &u), [(0, 1.0), (1, 0.0)]);
         // EM converges to all weight on gene 0 as well.
-        let em = distribute_multi(MultiMethod::Em, &u, &mols);
-        assert!((em[&0] - 5.0).abs() < 1e-6);
-        assert!(em.get(&1).copied().unwrap_or(0.0).abs() < 1e-6);
-
+        let em = run(MultiMethod::Em, &u);
+        assert!((em[0].1 - 1.0).abs() < 1e-6 && em[1].1.abs() < 1e-6);
         // With no unique evidence, PropUnique falls back to uniform.
-        let empty: HashMap<u32, f64> = HashMap::default();
-        let pu0 = distribute_multi(MultiMethod::PropUnique, &empty, &mols);
-        assert!((pu0[&0] - 0.5).abs() < 1e-9 && (pu0[&1] - 0.5).abs() < 1e-9);
+        let pu0 = run(MultiMethod::PropUnique, &HashMap::default());
+        assert_eq!(pu0, [(0, 0.5), (1, 0.5)]);
     }
 
     /// STAR's EM zeroes values below 0.01 at the start of a round, not at the
@@ -3062,8 +3147,129 @@ mod tests {
     fn em_keeps_the_last_round_below_the_cutoff() {
         let u: HashMap<u32, f64> = [(1u32, 1.0)].into_iter().collect();
         let em = distribute_multi(MultiMethod::Em, &u, &[vec![0u32, 1u32]]);
-        assert_eq!(em[&0], 0.007_812_5);
-        assert_eq!(em[&1], 1.992_187_5);
+        assert_eq!(em, [(0, 0.007_812_5), (1, 0.992_187_5)]);
+    }
+
+    /// A molecule's genes come in STAR's `geneReadCount` order: libstdc++ puts
+    /// each key of a new bucket at the head of the list, so with 13 buckets
+    /// genes 0, 1, 6 read back as 6, 1, 0, and 14 (bucket 1) goes before 1.
+    #[test]
+    fn molecule_genes_follow_the_libstdcxx_map() {
+        let rec = |u: &str, genes: Vec<u32>| crate::solo::MultiGeneRecord {
+            cb: 0,
+            umi: umi(u),
+            genes,
+            candidates: Vec::new(),
+        };
+        let recs = [
+            rec("AAAAAAAAAA", vec![0, 1, 6]),
+            rec("AAAAAAAAAA", vec![0, 1, 6]),
+            rec("CAAAAAAAAA", vec![1, 3, 14]),
+            rec("CAAAAAAAAA", vec![1, 14]),
+        ];
+        let recs: Vec<&crate::solo::MultiGeneRecord> = recs.iter().collect();
+        let mols = cell_molecules(&recs, &HashSet::default());
+        assert_eq!(mols, [vec![6, 1, 0], vec![14, 1]]);
+    }
+
+    /// Cell 0 of `test/make_solo_multigene_fixture.py` (overlapping genes A-D, G inside
+    /// A∩B, paralogs E/F): the rows STAR 2.7.11b writes to
+    /// `Solo.out/Gene/raw/UniqueAndMult-*.mtx` for it. Each UMI keeps the
+    /// genes all its reads share (`SoloFeature_collapseUMIall.cpp:289-343`);
+    /// under `--soloUMIfiltering` a UMI of the cell's unique-gene reads is
+    /// skipped, by its raw sequence or, for `MultiGeneUMI_CR`, its 1MM_CR one.
+    #[test]
+    fn multi_gene_umis_match_star_on_the_fixture() {
+        let [ga, gb, gc, gd, ge, gf, gg] = [0u32, 1, 2, 3, 4, 5, 6];
+        let u6 = "GCAAAAAAAA";
+        let u6x = "GCAAAAAAAC"; // 1MM from u6; 1MM_CR folds it into u6
+        let reads: Vec<(&str, Vec<u32>)> = vec![
+            ("CAAAAAAAAA", vec![ga, gb]), // {A,B} and {B,C} share B
+            ("CAAAAAAAAA", vec![gb, gc]),
+            ("GAAAAAAAAA", vec![ga, gb]), // {A,B} and {C,D} share nothing
+            ("GAAAAAAAAA", vec![gc, gd]),
+            ("TAAAAAAAAA", vec![ga, gb]), // also a unique-gene read of A
+            ("ACAAAAAAAA", vec![ga, gb]),
+            ("ACAAAAAAAA", vec![ga, gb]),
+            ("CCAAAAAAAA", vec![ge, gf]),
+            (u6x, vec![gb, gc]), // also a unique-gene read of B
+            ("TCAAAAAAAA", vec![gb, gc]),
+            ("TCAAAAAAAA", vec![gb, gc]),
+            ("TCAAAAAAAA", vec![gc, gd]),
+            ("AGAAAAAAAA", vec![ga, gb, gg]),
+            ("AGAAAAAAAA", vec![ga, gb, gg]),
+        ];
+        let recs: Vec<crate::solo::MultiGeneRecord> = reads
+            .into_iter()
+            .map(|(s, genes)| crate::solo::MultiGeneRecord {
+                cb: 0,
+                umi: umi(s),
+                genes,
+                candidates: Vec::new(),
+            })
+            .collect();
+        let recs: Vec<&crate::solo::MultiGeneRecord> = recs.iter().collect();
+        // The cell's unique-gene reads that share a UMI with ambiguous ones.
+        let mut umi_genes: HashMap<u64, HashMap<u32, u32>> = HashMap::default();
+        umi_genes
+            .entry(umi("TAAAAAAAAA"))
+            .or_default()
+            .insert(ga, 1);
+        umi_genes.entry(umi(u6)).or_default().insert(gb, 2);
+        umi_genes.entry(umi(u6x)).or_default().insert(gb, 1);
+
+        let check = |filtering, unique: &[(u32, f64)], want: [&str; 4]| {
+            let skip = unique_umi_keys(&umi_genes, filtering, 10);
+            let mols = cell_molecules(&recs, &skip);
+            let u: HashMap<u32, f64> = unique.iter().copied().collect();
+            let methods = [
+                MultiMethod::Uniform,
+                MultiMethod::PropUnique,
+                MultiMethod::Rescue,
+                MultiMethod::Em,
+            ];
+            for (m, want) in methods.into_iter().zip(want) {
+                let got: Vec<String> = merge_rows(unique, &distribute_multi(m, &u, &mols))
+                    .into_iter()
+                    .map(|(g, v)| format!("{} {v}", g + 1))
+                    .collect();
+                assert_eq!(got.join("|"), want, "{filtering:?} {m:?}");
+            }
+        };
+        // `--soloUMIdedup 1MM_All`, no filtering: nothing is skipped.
+        let u_all = [(ga, 2.0), (gb, 2.0), (gc, 1.0), (gd, 1.0)];
+        check(
+            UmiFiltering::None,
+            &u_all,
+            [
+                "1 3.33333|2 4.83333|3 2.5|4 1|5 0.5|6 0.5|7 0.333333",
+                "1 3.5|2 5.16667|3 2.33333|4 1|5 0.5|6 0.5|7 0",
+                "1 3.20848|2 5.41139|3 2.34091|4 1|5 0.5|6 0.5|7 0.0392157",
+                "1 3.05365|2 5.65806|3 2.28829|4 1|5 0.5|6 0.5|7 0",
+            ],
+        );
+        // MultiGeneUMI: the raw UMIs of unique-gene reads are skipped.
+        check(
+            UmiFiltering::MultiGeneUmi,
+            &u_all,
+            [
+                "1 2.83333|2 3.83333|3 2|4 1|5 0.5|6 0.5|7 0.333333",
+                "1 3|2 4|3 2|4 1|5 0.5|6 0.5|7 0",
+                "1 2.82976|2 4.12262|3 2|4 1|5 0.5|6 0.5|7 0.047619",
+                "1 2.80114|2 4.19886|3 2|4 1|5 0.5|6 0.5|7 0",
+            ],
+        );
+        // MultiGeneUMI_CR (1MM_CR): u6x was corrected to u6, so it counts.
+        check(
+            UmiFiltering::MultiGeneUmiCr,
+            &[(ga, 2.0), (gb, 3.0), (gc, 2.0), (gd, 1.0)],
+            [
+                "1 2.83333|2 5.33333|3 3.5|4 1|5 0.5|6 0.5|7 0.333333",
+                "1 2.8|2 5.8|3 3.4|4 1|5 0.5|6 0.5|7 0",
+                "1 2.68027|2 5.88429|3 3.39623|4 1|5 0.5|6 0.5|7 0.0392157",
+                "1 2.60371|2 6.03862|3 3.35767|4 1|5 0.5|6 0.5|7 0",
+            ],
+        );
     }
 
     /// STAR filters multi-gene UMIs on every feature, SJ included: a read that
