@@ -2488,6 +2488,7 @@ mod tests {
         let genome = make_test_genome();
 
         let transcript = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 10,
@@ -2545,6 +2546,7 @@ mod tests {
 
         let projected = vec![
             Transcript {
+                annot_del: (0, 0),
                 output_rank: 0,
                 chr_idx: 0,
                 genome_start: 0,
@@ -2561,6 +2563,7 @@ mod tests {
                 junction_strand: vec![],
             },
             Transcript {
+                annot_del: (0, 0),
                 output_rank: 0,
                 chr_idx: 0,
                 genome_start: 2,
@@ -2611,6 +2614,7 @@ mod tests {
         let params = Parameters::parse_from(vec!["rustar-aligner", "--readFilesIn", "test.fq"]);
 
         let projected = vec![Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 0,
@@ -2698,6 +2702,7 @@ mod tests {
         let genome = make_test_genome();
 
         let mate1_transcript = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 0,
@@ -2721,6 +2726,7 @@ mod tests {
         };
 
         let mate2_transcript = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 4,
@@ -2818,6 +2824,7 @@ mod tests {
 
         // Mate1 at position 0 (chr_start=0, so per-chr pos = 1)
         let this_transcript = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 0,
@@ -2842,6 +2849,7 @@ mod tests {
 
         // Mate2 at position 4 (chr_start=0, so per-chr pos = 5)
         let mate_transcript = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 4,
@@ -2920,6 +2928,7 @@ mod tests {
         let chr_idx = 7;
 
         let t1 = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx,
             genome_start: 100,
@@ -2943,6 +2952,7 @@ mod tests {
         };
 
         let t2 = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx,
             genome_start: 200,
@@ -3002,6 +3012,7 @@ mod tests {
         let chr_idx = 3;
 
         let t1 = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx,
             genome_start: 200,
@@ -3025,6 +3036,7 @@ mod tests {
         };
 
         let t2 = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx,
             genome_start: 100,
@@ -3066,6 +3078,7 @@ mod tests {
 
         // Transcript with 2 mismatches and a 3bp deletion → NM = 2 + 3 = 5
         let transcript = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 0,
@@ -3144,6 +3157,7 @@ mod tests {
         // soft clips.
         let genome = make_test_genome();
         let tr = |cigar: Vec<Op>| Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 0,
@@ -3191,6 +3205,7 @@ mod tests {
         let genome = make_test_genome();
 
         let transcript = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 10,
@@ -3246,6 +3261,7 @@ mod tests {
 
         let transcripts = vec![
             Transcript {
+                annot_del: (0, 0),
                 output_rank: 0,
                 chr_idx: 0,
                 genome_start: 0,
@@ -3262,6 +3278,7 @@ mod tests {
                 junction_strand: vec![],
             },
             Transcript {
+                annot_del: (0, 0),
                 output_rank: 0,
                 chr_idx: 0,
                 genome_start: 2,
@@ -3278,6 +3295,7 @@ mod tests {
                 junction_strand: vec![],
             },
             Transcript {
+                annot_del: (0, 0),
                 output_rank: 0,
                 chr_idx: 0,
                 genome_start: 4,
@@ -3338,6 +3356,7 @@ mod tests {
         ]);
 
         let transcript = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 0,
@@ -3390,6 +3409,7 @@ mod tests {
         ]);
 
         let mk = |genome_start: u64, score: i32| Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start,
@@ -3450,6 +3470,7 @@ mod tests {
 
         let transcripts = vec![
             Transcript {
+                annot_del: (0, 0),
                 output_rank: 0,
                 chr_idx: 0,
                 genome_start: 0,
@@ -3466,6 +3487,7 @@ mod tests {
                 junction_strand: vec![],
             },
             Transcript {
+                annot_del: (0, 0),
                 output_rank: 0,
                 chr_idx: 0,
                 genome_start: 2,
@@ -3521,6 +3543,7 @@ mod tests {
         // Mode 1 (default) just returns whatever the caller already computed (opaque here).
         // Mode 2 uses the per-mate max/min span (100) and signs by genomic leftmost (mate1).
         let mate1 = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 100,
@@ -3574,6 +3597,7 @@ mod tests {
         let genome = make_test_genome();
 
         let transcript = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 0,
@@ -3625,6 +3649,7 @@ mod tests {
         let genome = make_test_genome();
 
         let transcript = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 0,
@@ -3672,6 +3697,7 @@ mod tests {
         let genome = make_test_genome();
 
         let transcript = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 0,
@@ -3723,6 +3749,7 @@ mod tests {
         let genome = make_test_genome();
 
         let transcript = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 0,
@@ -3776,6 +3803,7 @@ mod tests {
         let genome = make_test_genome();
 
         let transcript = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 0,
@@ -3835,6 +3863,7 @@ mod tests {
 
         let transcripts: Vec<Transcript> = (0..5)
             .map(|i| Transcript {
+                annot_del: (0, 0),
                 output_rank: 0,
                 chr_idx: 0,
                 genome_start: i as u64,
@@ -3905,6 +3934,7 @@ mod tests {
     fn test_build_jm_tag_basic() {
         use cigar::op::{Kind, Op};
         let transcript = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 0,
@@ -3934,6 +3964,7 @@ mod tests {
     fn test_build_jm_tag_annotated() {
         use cigar::op::{Kind, Op};
         let transcript = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 0,
@@ -3963,6 +3994,7 @@ mod tests {
     fn test_build_jm_tag_empty() {
         use cigar::op::{Kind, Op};
         let transcript = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 0,
@@ -3990,6 +4022,7 @@ mod tests {
     fn test_build_jm_tag_multiple_junctions() {
         use cigar::op::{Kind, Op};
         let transcript = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 0,
@@ -4021,6 +4054,7 @@ mod tests {
     fn test_build_ji_tag_basic() {
         use cigar::op::{Kind, Op};
         let transcript = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 100,
@@ -4051,6 +4085,7 @@ mod tests {
     fn test_build_ji_tag_empty() {
         use cigar::op::{Kind, Op};
         let transcript = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 0,
@@ -4080,6 +4115,7 @@ mod tests {
         // Genome: ACGTACGT (A=0,C=1,G=2,T=3)
         let genome = make_test_genome();
         let transcript = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 0,
@@ -4108,6 +4144,7 @@ mod tests {
         // Genome: ACGTACGT
         let genome = make_test_genome();
         let transcript = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 0,
@@ -4137,6 +4174,7 @@ mod tests {
         // Genome: ACGTACGT
         let genome = make_test_genome();
         let transcript = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 0,
@@ -4169,6 +4207,7 @@ mod tests {
         // Genome: ACGTACGT
         let genome = make_test_genome();
         let transcript = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 0,
@@ -4201,6 +4240,7 @@ mod tests {
         // Genome: ACGTACGT
         let genome = make_test_genome();
         let transcript = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 2, // Starts at G
@@ -4234,6 +4274,7 @@ mod tests {
         let genome = make_test_genome();
 
         let transcript = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 0,
@@ -4293,6 +4334,7 @@ mod tests {
 
         // Mate1: forward, chr 0, pos 0
         let mate1_trans = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 0,
@@ -4317,6 +4359,7 @@ mod tests {
 
         // Mate2: reverse, chr 0, pos 4
         let mate2_trans = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 4,
@@ -4404,6 +4447,7 @@ mod tests {
 
         // Mate1: score=100, 0 mismatches, no junctions
         let mate1_trans = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 0,
@@ -4428,6 +4472,7 @@ mod tests {
 
         // Mate2: score=80, 2 mismatches, 1 deletion
         let mate2_trans = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 4,
@@ -4535,6 +4580,7 @@ mod tests {
 
         // Both mates forward
         let mate1_trans = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 0,
@@ -4558,6 +4604,7 @@ mod tests {
         };
 
         let mate2_trans = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 4,
@@ -4638,6 +4685,7 @@ mod tests {
         let genome = make_test_genome();
 
         let transcript = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 0,
@@ -4718,6 +4766,7 @@ mod tests {
         let genome = make_test_genome();
 
         let transcript = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 0,
@@ -4795,6 +4844,7 @@ mod tests {
         let genome = make_test_genome();
 
         let transcript = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 0,
@@ -4998,6 +5048,7 @@ mod tests {
         let genome = make_test_genome();
 
         let transcript = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 0,
@@ -5057,6 +5108,7 @@ mod tests {
         let genome = make_test_genome();
 
         let transcript = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 0,
@@ -5181,6 +5233,7 @@ mod tests {
         let genome = make_test_genome();
 
         let mapped_transcript = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 0,
@@ -5233,6 +5286,7 @@ mod tests {
         let genome = make_test_genome();
 
         let mapped_transcript = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 2,
@@ -5301,6 +5355,7 @@ mod tests {
         let genome = make_test_genome();
 
         let mapped_transcript = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 0,
@@ -5346,6 +5401,7 @@ mod tests {
         let genome = make_test_genome();
         let params = Parameters::parse_from(["rustar-aligner", "--readFilesIn", "r1.fq", "r2.fq"]);
         let tr = |start: u64, is_reverse: bool| Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: start,
@@ -5418,6 +5474,7 @@ mod tests {
     fn spliced_gtag_transcript() -> Transcript {
         use cigar::op::{Kind, Op};
         Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 0,

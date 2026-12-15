@@ -772,6 +772,7 @@ mod tests {
 
         // Create a simple transcript
         let transcript = Transcript {
+            annot_del: (0, 0),
             output_rank: 0,
             chr_idx: 0,
             genome_start: 100,
