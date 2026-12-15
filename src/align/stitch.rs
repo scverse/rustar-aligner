@@ -1466,6 +1466,8 @@ fn stitch_align_in_place(
 
     let mut d_score: i32 = 0;
     let mut gap_mm: u32 = 0;
+    // STAR's simple stitching through an annotated junction (`stitchAlignToTranscript.cpp:18-34`).
+    let mut simple_sjdb = false;
 
     if genome_gap > read_gap {
         // Deletion or splice junction
@@ -1488,6 +1490,7 @@ fn stitch_align_in_place(
             }
             _ => None,
         };
+        simple_sjdb = sjdb_junction.is_some();
         let is_splice = sjdb_junction.is_some()
             || (del >= scorer.align_intron_min && del <= scorer.align_intron_max);
 
@@ -1846,8 +1849,11 @@ fn stitch_align_in_place(
     let total_mm = new_wt.n_mismatch + gap_mm;
     // STAR (stitchAlignToTranscript.cpp:314) bounds only the absolute count,
     // `outFilterMismatchNmaxTotal`; the mismatch ratio is applied to the final
-    // best transcript by `mappedFilter`, not while stitching.
-    if total_mm > scorer.n_mm_max {
+    // best transcript by `mappedFilter`, not while stitching. The simple sjdb
+    // stitch (`:18-34`) has no such check: a transcript that already carries
+    // the mismatches of an end-to-end mate extension still takes its annotated
+    // junction, and later fails `mappedFilter` as "too many mismatches".
+    if !simple_sjdb && total_mm > scorer.n_mm_max {
         return false;
     }
 
@@ -3918,6 +3924,140 @@ mod tests {
         );
         assert_eq!(out.junction_annotated, vec![true]);
         assert_eq!(out.junction_shifts, vec![(1, 0)]);
+    }
+
+    /// STAR's simple stitch through an annotated junction (stitchAlignToTranscript.cpp:18-34)
+    /// does not check the transcript's mismatch count; the general stitch does (`:314`).
+    #[test]
+    fn simple_sjdb_stitch_skips_the_mismatch_limit() {
+        use crate::junction::SpliceJunctionDb;
+        use crate::junction::sjdb_insert::PreparedJunction;
+
+        let enc = |s: &str| -> Vec<u8> {
+            s.bytes()
+                .map(|b| match b {
+                    b'A' => 0,
+                    b'C' => 1,
+                    b'G' => 2,
+                    _ => 3,
+                })
+                .collect()
+        };
+        // E1 ends in G, the intron ends in G: one base of left repeat.
+        let e1 = "ACGTTGCAAGTCCATGACTG";
+        let intron = format!("CC{}CG", "A".repeat(26));
+        let e2 = "TGACCTGAGTCAGGTACTAC";
+        let genome_seq = enc(&format!("{e1}{intron}{e2}"));
+        let mut index = make_index_with_seq(&genome_seq);
+        // Annotation: intron [20, 49]; stored flushed left: [19, 48].
+        index.prepared_junctions = vec![PreparedJunction {
+            chr_idx: 0,
+            start_pos: 19,
+            end_pos: 48,
+            motif: 0,
+            shift_left: 1,
+            shift_right: 0,
+            strand: 0,
+            src_strand: 0,
+            priority: 20,
+        }];
+        index.junction_db = SpliceJunctionDb::from_raw_junctions(&[(0, 19, 48, 0)]);
+
+        let read_seq = enc(&format!("{e1}{e2}"));
+        let scorer = crate::align::score::AlignmentScorer {
+            score_gap: 0,
+            score_gap_noncan: -8,
+            score_gap_gcag: -4,
+            score_gap_atac: -8,
+            score_del_open: -2,
+            score_del_base: -2,
+            score_ins_open: -2,
+            score_ins_base: -2,
+            align_intron_min: 21,
+            sjdb_score: 2,
+            align_sj_stitch_mismatch_nmax: [0, -1, 0, 0],
+            n_mm_max: 10,
+            p_mm_max: 0.3,
+            align_sj_overhang_min: 5,
+            align_sjdb_overhang_min: 3,
+            align_intron_max: 589_824,
+            score_genomic_length_log2_scale: -0.25,
+            score_stitch_sj_shift: 1,
+            align_spliced_mate_map_lmin: 0,
+            align_spliced_mate_map_lmin_over_lmate: 0.66,
+            out_filter_score_min_over_lread: 0.66,
+            align_ends_type: crate::params::AlignEndsType::default(),
+            intron_filter: crate::align::score::IntronFilter::default(),
+            multimap_score_range: 1,
+            record_all_window_transcripts: false,
+            keep_end_to_end_kills: false,
+        };
+        let cluster = SeedCluster {
+            alignments: Vec::new(),
+            chr_idx: 0,
+            genome_start: 0,
+            genome_end: 70,
+            is_reverse: false,
+            anchor_idx: 0,
+            anchor_bin: 0,
+        };
+        // Seed A: E1 (a Gsj half); seed B: the last 15 bases of E2 (a genomic seed).
+        let mut wt = WorkingTranscript::new();
+        wt.exons.push(ExonBlock {
+            read_start: 0,
+            read_end: 20,
+            genome_start: 0,
+            genome_end: 20,
+            mate_id: 2,
+            sj_a: Some(0),
+        });
+        wt.score = 20;
+        // Mismatches already over `n_mm_max`, as after an end-to-end mate extension.
+        wt.n_mismatch = 20;
+        wt.read_start = 0;
+        wt.read_end = 20;
+        wt.genome_start = 0;
+        wt.genome_end = 20;
+        // Seed B: the other half of the same Gsj hit, so STAR's simple stitch applies.
+        let wa = WindowAlignment {
+            seed_idx: 1,
+            read_pos: 20,
+            length: 20,
+            genome_pos: 50,
+            sa_pos: 50,
+            n_rep: 1,
+            is_anchor: false,
+            mate_id: 2,
+            sj_a: Some(0),
+        };
+        let mut jcache = crate::align::score::JunctionScanCache::new();
+        let stitch = |wa: &WindowAlignment, jcache: &mut crate::align::score::JunctionScanCache| {
+            stitch_align_to_transcript(
+                &wt,
+                wa,
+                &read_seq,
+                &index,
+                &scorer,
+                &cluster,
+                Some(&index.junction_db),
+                0,
+                jcache,
+                "",
+            )
+        };
+        let out = stitch(&wa, &mut jcache).expect("simple sjdb stitch has no mismatch limit");
+        assert_eq!(out.n_mismatch, 20);
+        assert_eq!(out.junction_annotated, vec![true]);
+        // The general stitch keeps `outFilterMismatchNmaxTotal` (stitchAlignToTranscript.cpp:314).
+        let general = WindowAlignment {
+            read_pos: 25,
+            length: 15,
+            genome_pos: 55,
+            sa_pos: 55,
+            sj_a: None,
+            ..wa
+        };
+        assert!(stitch(&general, &mut jcache).is_none());
     }
 
     /// Two halves of one Gsj hit stitch through their annotated junction even
