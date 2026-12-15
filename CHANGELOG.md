@@ -13,6 +13,23 @@ Sections commonly used: Features, Bug fixes, Other changes.
 
 ### Bug fixes
 
+- `--soloCellReadStats` takes STAR's values, `None` and `Standard`, and
+  `CellReads.stats` is STAR's, byte for byte, for `Gene` and `GeneFull`:
+  - each feature counts its own flags: `featureU`/`featureM` from its own
+    genes (`featureM` without `--soloMultiMappers` too), `exonic` for `Gene`
+    when the read has a gene and never for `GeneFull`, which STAR does not
+    classify; STAR sets no `intronic`, `exonicAS` or `intronicAS` there;
+  - barcodes resolve as when counting: a 1MM correction rejected by
+    `oneExact` or a 1MM_multi barcode the posterior cannot pick goes to
+    `CBnotInPasslist`, a resolved 1MM_multi barcode to its cell under
+    `cbMMmultiple`; reads with no barcode match or a rejected UMI are in
+    `CBnotInPasslist`;
+  - `nUMImulti` and `nGenesMulti` are the first `--soloMultiMappers`
+    method's multi-gene totals, and a cell no feature record went to
+    shows 0 for all four totals;
+  - rows come in the order of STAR's libstdc++ `unordered_map`
+    (`src/solo/libstdcxx_hash.rs`), filled in read order, with a thread
+    count of 1 or more.
 - A pair with one aligned mate is no longer reported as one unique location. Single-mate
   alignments now compete with pairs for the score range, the primary and `NH`, and pass the
   same `mappedFilter` and `--outFilterMultimapNmax` checks: a mate in a 3-copy repeat gets
@@ -926,7 +943,7 @@ Sections commonly used: Features, Bug fixes, Other changes.
   glibc's malloc and per-thread heaps that return whole segments to
   the OS when abandoned, so allocator cache size stays bounded.
 
-- **`--soloCellReadStats CB`** writes `Solo.out/<feature>/CellReads.stats`:
+- **`--soloCellReadStats Standard`** writes `Solo.out/<feature>/CellReads.stats`:
   one row per cell barcode with fifteen counters describing what
   happened to its reads — barcode match quality, unique or multi
   genomic mapping, feature assignment, exonic/intronic and their

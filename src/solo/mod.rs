@@ -13,6 +13,7 @@ pub mod cell_reads;
 pub mod count;
 pub mod gene;
 pub mod libcxx_rng;
+pub mod libstdcxx_hash;
 pub mod sgt;
 pub mod smartseq;
 pub mod transcript3p;
@@ -32,6 +33,7 @@ use crate::error::Error;
 use crate::io::fastq::{EncodedRead, FastqReader, decode_base};
 use crate::params::{Parameters, SoloType};
 use crate::quant::GeneAnnotation;
+use crate::solo::cell_reads::{CbEvent, CellReadEvent};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1292,9 +1294,9 @@ pub struct SoloContext {
     /// `--soloMultiMappers` includes a non-`Unique` method → capture gene-
     /// ambiguous reads for distribution into `UniqueAndMult-*.mtx`.
     pub want_multi: bool,
-    /// `--soloCellReadStats CB`: the per-cell read summary, or `None` when the
-    /// flag is off. Behind a mutex like the other per-read collections; the
-    /// lock is only taken when the flag asks for the file.
+    /// `--soloCellReadStats Standard`: the per-cell read summary of every
+    /// feature, or `None` when the flag is off. Folded in input order by the
+    /// solo loops' consumer.
     pub cell_read_stats: Option<Mutex<crate::solo::cell_reads::CellReadStats>>,
     /// Chromosome indices named by `--genomeChrSetMitochondrial`, for the
     /// `mito` column.
@@ -1408,6 +1410,8 @@ pub struct SoloReadOutcome {
     /// Barcode facts for the per-read SAM tags. `None` when the barcode read was
     /// too short to extract a CB+UMI at all.
     pub barcode: Option<SoloBarcodeTags>,
+    /// The read's `CellReads.stats` flags, under `--soloCellReadStats Standard`.
+    pub cell_read: Option<CellReadEvent>,
 }
 
 impl SoloReadOutcome {
@@ -1608,6 +1612,7 @@ impl SoloContext {
                 parsed
             }
         };
+        let n_features = features.len();
         let recorders = features.iter().map(|_| SoloRecorder::new()).collect();
         let sj_enabled = params.solo_features.iter().any(|f| f == "SJ");
         let velocyto_enabled = params.solo_features.iter().any(|f| f == "Velocyto");
@@ -1645,8 +1650,8 @@ impl SoloContext {
             velocyto_enabled,
             velocyto_records: Mutex::new(VelocytoRecords::default()),
             want_multi,
-            cell_read_stats: (params.solo_cell_read_stats == "CB")
-                .then(|| Mutex::new(crate::solo::cell_reads::CellReadStats::new())),
+            cell_read_stats: (params.solo_cell_read_stats == "Standard")
+                .then(|| Mutex::new(crate::solo::cell_reads::CellReadStats::new(n_features))),
             mito_chr: params
                 .genome_chr_set_mitochondrial
                 .iter()
@@ -1959,6 +1964,8 @@ impl SoloContext {
             Ok(bc) => bc,
             Err(miss) => {
                 self.record_barcode_miss(miss);
+                out.cell_read =
+                    self.cell_read_event(CbEvent::NoCb, &class, n_loci, cdna_transcripts, &out);
                 return out;
             }
         };
@@ -1984,11 +1991,17 @@ impl SoloContext {
         let cb_resolved: Option<u32> = match &cb_match {
             CbMatch::Exact(idx) | CbMatch::Corrected(idx) => Some(*idx),
             CbMatch::Multi(_) => None, // deferred to collation
-            CbMatch::NoMatch | CbMatch::NinCb | CbMatch::MultMatchRejected => return out,
+            CbMatch::NoMatch | CbMatch::NinCb | CbMatch::MultMatchRejected => {
+                out.cell_read =
+                    self.cell_read_event(CbEvent::NoCb, &class, n_loci, cdna_transcripts, &out);
+                return out;
+            }
         };
 
         // UMI validity.
         let UmiCheck::Ok(umi) = umi_status else {
+            out.cell_read =
+                self.cell_read_event(CbEvent::NoCb, &class, n_loci, cdna_transcripts, &out);
             return out;
         };
 
@@ -2149,14 +2162,13 @@ impl SoloContext {
         // The read's `cbMatch` is >= 0 here: STAR's `SoloReadFeature::record`
         // counts it for every feature.
         self.record_feature_stats(n_loci, &class, &out, code == 0, junctions);
-        self.record_cell_read(
-            cb_resolved,
-            &cb_match,
-            n_loci,
-            &class,
-            cdna_transcripts,
-            &out,
-        );
+        let cb_event = match &cb_match {
+            CbMatch::Exact(i) => CbEvent::Exact(*i),
+            CbMatch::Corrected(i) => CbEvent::Corrected(*i),
+            CbMatch::Multi(c) => CbEvent::Multi(c.clone()),
+            CbMatch::NoMatch | CbMatch::NinCb | CbMatch::MultMatchRejected => CbEvent::NoCb,
+        };
+        out.cell_read = self.cell_read_event(cb_event, &class, n_loci, cdna_transcripts, &out);
         // Transcript3p: every transcript this read is concordant with, and how
         // far its 3' end sits from each transcript's. Uniquely-mapped reads
         // only — a read at several genomic loci says nothing about isoforms.
@@ -2178,53 +2190,62 @@ impl SoloContext {
         out
     }
 
-    /// Fold one read into `CellReads.stats`, when `--soloCellReadStats CB`
-    /// asked for it.
-    ///
-    /// Called at the end of read processing so the counted flags reflect what
-    /// the read actually produced, rather than what it looked eligible for.
-    #[allow(clippy::too_many_arguments)]
-    fn record_cell_read(
+    /// This read's `CellReads.stats` flags, per feature, when
+    /// `--soloCellReadStats Standard` asked for the file
+    /// (`SoloReadFeature_record.cpp:24-64`; see [`cell_reads`]). Folded in
+    /// input order by the caller.
+    fn cell_read_event(
         &self,
-        cb_resolved: Option<u32>,
-        cb_match: &CbMatch,
-        n_loci: usize,
+        cb: CbEvent,
         class: &crate::solo::gene::ReadClass,
+        n_loci: usize,
         transcripts: &[Transcript],
         out: &SoloReadOutcome,
-    ) {
-        let Some(stats) = &self.cell_read_stats else {
-            return;
+    ) -> Option<CellReadEvent> {
+        use crate::solo::cell_reads::bit;
+        self.cell_read_stats.as_ref()?;
+        let genome = match n_loci {
+            0 => 0,
+            1 => bit::GENOME_U,
+            _ => bit::GENOME_M,
         };
-        let counted_u = out.per_feature.iter().any(|f| f.record.is_some());
-        let counted_m = out.per_feature.iter().any(|f| f.multi_gene.is_some());
-        let feature_u = counted_u || out.per_feature.iter().any(|f| f.multi.is_some());
-        let flag = crate::solo::cell_reads::CellReadFlag {
-            cb_perfect: matches!(cb_match, CbMatch::Exact(_)),
-            cb_mm_unique: matches!(cb_match, CbMatch::Corrected(_)),
-            cb_mm_multiple: matches!(cb_match, CbMatch::Multi(_)),
-            genome_u: n_loci == 1,
-            genome_m: n_loci > 1,
-            feature_u,
-            feature_m: counted_m,
-            // The region columns split by strand: STAR reports an antisense
-            // read under `exonicAS`/`intronicAS`, not under `exonic`/`intronic`.
-            exonic: !class.antisense && class.region == Some(Region::Exonic),
-            intronic: !class.antisense && class.region == Some(Region::Intronic),
-            exonic_as: class.antisense && class.region == Some(Region::Exonic),
-            intronic_as: class.antisense && class.region == Some(Region::Intronic),
-            mito: !self.mito_chr.is_empty()
-                && transcripts
-                    .iter()
-                    .any(|t| self.mito_chr.contains(&t.chr_idx)),
-            counted_u,
-            counted_m,
+        let mito = if n_loci > 0
+            && transcripts
+                .iter()
+                .any(|t| self.mito_chr.contains(&t.chr_idx))
+        {
+            bit::MITO
+        } else {
+            0
         };
-        let mut stats = stats.lock().unwrap();
-        match cb_resolved {
-            Some(cb) => stats.add_cell(cb, &flag),
-            None => stats.add_no_cb(&flag),
-        }
+        let flags = self
+            .features
+            .iter()
+            .enumerate()
+            .map(|(fi, &feature)| {
+                let assignment = match feature {
+                    SoloFeature::Gene => class.gene,
+                    SoloFeature::GeneFull => class.gene_full,
+                };
+                let genes = match assignment {
+                    GeneAssignment::Gene(_) => bit::FEATURE_U,
+                    GeneAssignment::Ambiguous => bit::FEATURE_M,
+                    GeneAssignment::NoFeature | GeneAssignment::Unmapped => 0,
+                };
+                // `Gene` marks a read with a gene exonic (`classifyAlign`);
+                // `GeneFull` sets no region flag.
+                let exonic = if feature == SoloFeature::Gene && genes != 0 {
+                    bit::EXONIC
+                } else {
+                    0
+                };
+                let recorded = out.per_feature.get(fi).is_some_and(|fo| {
+                    fo.record.is_some() || fo.multi.is_some() || fo.multi_gene.is_some()
+                });
+                genome | mito | genes | exonic | if recorded { bit::RECORDED } else { 0 }
+            })
+            .collect();
+        Some(CellReadEvent { cb, flags })
     }
 
     /// Process one 5' paired-end solo read (`--soloBarcodeMate 1`): the barcode is
