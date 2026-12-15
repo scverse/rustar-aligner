@@ -165,6 +165,11 @@ pub struct PairedAlignment {
     pub combined_wt_score: i32,
     /// Rank in STAR's output order (`trMult`), as [`Transcript::output_rank`].
     pub output_rank: u32,
+    /// For a pair converted from a `--peOverlapNbasesMin` merge: STAR's `nIns`, `lIns`,
+    /// `nDel`, `lDel`, which it copies from the merged read, with `lDel=t.nDel`
+    /// (ReadAlign_peOverlapMergeMap.cpp:255-258). `Log.final.out` counts these instead
+    /// of the mates' CIGARs.
+    pub merged_indels: Option<[u32; 4]>,
 }
 
 impl PairedAlignment {
@@ -1156,6 +1161,7 @@ pub fn align_paired_read(
                     mate2_region: (0, len2),
                     is_proper_pair,
                     insert_size,
+                    merged_indels: Some(merged_indels(t)),
                 };
                 // STAR's alignScore takes the length penalty over first exon start to last
                 // exon end in transcript order (Transcript_alignScore.cpp:55-58), not the
@@ -1366,7 +1372,23 @@ fn try_pair_transcripts(
         is_proper_pair,
         insert_size,
         combined_wt_score,
+        merged_indels: None,
     })
+}
+
+/// STAR's indel counts of a merged-read transcript as the converted pair keeps them:
+/// `lDel` is set to `nDel` (ReadAlign_peOverlapMergeMap.cpp:255-258).
+fn merged_indels(t: &Transcript) -> [u32; 4] {
+    use noodles::sam::alignment::record::cigar::op::Kind;
+    let ops = |kind| t.cigar.iter().filter(move |op| op.kind() == kind);
+    let n_del = ops(Kind::Deletion).count() as u32;
+    let ins = ops(Kind::Insertion);
+    [
+        ins.clone().count() as u32,
+        ins.map(|op| op.len() as u32).sum(),
+        n_del,
+        n_del,
+    ]
 }
 
 /// Check if paired alignment is a proper pair (SAM flag 0x2).
@@ -1684,6 +1706,7 @@ mod tests {
             mate1_region: (0, 45),
             mate2_region: (0, 45),
             is_proper_pair: true,
+            merged_indels: None,
             insert_size: 0,
             combined_wt_score: 65,
         };
@@ -2454,6 +2477,7 @@ mod tests {
             mate1_region: (0, 100),
             mate2_region: (0, 100),
             is_proper_pair: true,
+            merged_indels: None,
             insert_size: 200,
             combined_wt_score: 0,
         }));

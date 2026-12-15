@@ -81,6 +81,12 @@ Sections commonly used: Features, Bug fixes, Other changes.
   order, not over the pair's extent. Mates that protrude past each other
   (mate 1 at 749391, mate 2 at 749281, 150 bases each) score `AS:i:287` as in
   STAR, not 286.
+- `--peOverlapNbasesMin`: `Log.final.out` counts the insertions and deletions
+  of a merged pair as STAR does, from the merged read: an indel where the
+  mates overlap counts once, and each deletion counts as 1 base long, since
+  STAR sets the deletion length to the deletion count there. The average
+  lengths on the C. elegans pairs are now STAR's 1.07 (deletions) and 1.06
+  (insertions), not 1.30 and 1.04.
 
 - `--alignMatesGapMax` limits the gap between the mates, as in STAR, not the
   fragment span. A pair with mates at 33713 and 33997 (gap 184) was reported
