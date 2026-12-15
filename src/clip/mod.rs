@@ -52,18 +52,17 @@ pub struct ClipParams {
 
 /// Build [`ClipParams`] for `mate` (0 or 1) from the run's `--clip{5,3}pNbases`
 /// / `--clip3pAdapterSeq` / `--clip3pAdapterMMp` / `--clip{5,3}pAfterAdapterNbases`.
-/// `-` (STAR's sentinel) means no adapter. The fixed `--clip{5,3}pNbases` are
-/// per-mate (`clip5p(mate)`/`clip3p(mate)`); the adapter / mmp / after-adapter
-/// clips are single-valued and apply to both mates. Cheap to build per batch.
+/// `-` (STAR's sentinel) means no adapter. The `--clip3p*` options are per-mate,
+/// one value applying to both mates; `--clip5pAfterAdapterNbases` is single-valued.
+/// Cheap to build per batch.
 pub fn clip_params_from(params: &Parameters, mate: usize) -> ClipParams {
     // Encode the adapter to base codes (A=0..T=3) ONCE here. The read reaching
     // clip_mate is already numeric (io::fastq encodes at read time), so the 3'
     // Hamming scan compares numeric-vs-numeric — re-encoding the read there turned
     // every base into N (code 4) and silently disabled all adapter clipping.
-    let adapter = if params.clip3p_adapter_seq == "-" {
-        Vec::new()
-    } else {
-        params.clip3p_adapter_seq.bytes().map(encode_base).collect()
+    let adapter = match params.clip3p_adapter(mate) {
+        "-" => Vec::new(),
+        a => a.bytes().map(encode_base).collect(),
     };
     ClipParams {
         five: ClipEnd {
@@ -75,8 +74,8 @@ pub fn clip_params_from(params: &Parameters, mate: usize) -> ClipParams {
         three: ClipEnd {
             n: params.clip3p(mate),
             adapter,
-            ad_mmp: params.clip3p_adapter_mmp,
-            n_after: params.clip3p_after_adapter_nbases as usize,
+            ad_mmp: params.clip3p_adapter_mmp(mate),
+            n_after: params.clip3p_after_adapter(mate),
         },
     }
 }

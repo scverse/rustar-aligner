@@ -50,6 +50,10 @@ Sections commonly used: Features, Bug fixes, Other changes.
   STAR, not "too short" (DIVERGENCE.md §5). With `--chimSegmentMin` as well, this moved
   663 of the yeast 10k pairs. Chimeric detection still pairs such a transcript, as STAR's
   `trAll` holds it, unless no transcript of the read scores above 0.
+- `--clip3pAdapterSeq`, `--clip3pAdapterMMp` and `--clip3pAfterAdapterNbases` take one
+  value per mate, as STAR does; one value still applies to both mates, as for
+  `--clip3pNbases`. STAR's paired-end spelling (`--clip3pAdapterSeq AGATCGGAAGAGC
+  AGATCGGAAGAGC --clip3pAdapterMMp 0.1 0.1`) failed at startup with exit 2 (#398).
 - A pair with one aligned mate is no longer reported as one unique location. Single-mate
   alignments now compete with pairs for the score range, the primary and `NH`, and pass the
   same `mappedFilter` and `--outFilterMultimapNmax` checks: a mate in a 3-copy repeat gets
