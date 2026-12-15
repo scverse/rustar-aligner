@@ -72,6 +72,10 @@ Sections commonly used: Features, Bug fixes, Other changes.
   second nor end after it beyond its soft clip; BAM output keeps 0x2 on every
   pair, as STAR's does. On 500,000 2x150 C. elegans pairs, 6,015 pairs had
   the wrong flag.
+- `--peOverlapNbasesMin`: the alignments of a merged pair keep the merged
+  read's window order, and the primary is the first best-scoring one, without
+  the shorter-span tie-break of stitched pairs, as in STAR. On the same
+  C. elegans pairs, 25 multimapping pairs had another primary or order.
 
 - `--alignMatesGapMax` limits the gap between the mates, as in STAR, not the
   fragment span. A pair with mates at 33713 and 33997 (gap 184) was reported

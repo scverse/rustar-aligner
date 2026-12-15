@@ -1125,6 +1125,11 @@ pub fn align_paired_read(
             merge_params.out_filter_mismatch_nover_read_lmax = 1.0;
             let (merged_transcripts, _merged_chim, _n_mapq, _unmapped, _best) =
                 align_read_inner(&merge.merged, read_name, index, &merge_params, false)?;
+            // STAR converts the merged read's transcripts window by window
+            // (ReadAlign_peOverlapMergeMap.cpp:276-302), so the pairs keep its window
+            // order, not the primary-first order align_read_inner returns.
+            let mut merged_transcripts = merged_transcripts;
+            merged_transcripts.sort_by_key(|t| t.output_rank);
             let mut converted: Vec<PairedAlignmentResult> = Vec::new();
             for t in &merged_transcripts {
                 let Some((m1, m2)) = crate::align::pe_overlap::convert_merged_transcript_to_pe(
@@ -1235,7 +1240,9 @@ pub fn align_paired_read(
         mult_map_order(
             &mut alignments,
             PairedAlignmentResult::score,
-            PairedAlignmentResult::g_length,
+            // Converted pairs take as trBest the first window with a strictly higher
+            // score, with no gLength tie-break (ReadAlign_peOverlapMergeMap.cpp:296-299).
+            |a: &PairedAlignmentResult| if pe_overlap_replaced { 0 } else { a.g_length() },
             PairedAlignmentResult::output_rank_mut,
             params.out_sam_mult_nmax >= 0,
         );
@@ -2483,6 +2490,15 @@ mod tests {
             out,
             vec![(89, 91, 0), (89, 90, 1), (88, 91, 2), (89, 90, 3)]
         );
+    }
+
+    #[test]
+    fn mult_map_order_without_g_length_picks_first_best() {
+        // Converted peOverlap pairs: trBest is the first best-scoring window
+        // (ReadAlign_peOverlapMergeMap.cpp:296-299), whatever the spans.
+        let mut items = vec![(88, 90, 0u32), (89, 91, 0), (89, 90, 0)];
+        mult_map_order(&mut items, |t| t.0, |_| 0, |t| &mut t.2, false);
+        assert_eq!(items[0], (89, 91, 1));
     }
 
     #[test]
