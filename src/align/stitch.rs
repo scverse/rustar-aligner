@@ -2437,10 +2437,9 @@ fn wt_final_score(wt: &WorkingTranscript, scorer: &AlignmentScorer) -> i32 {
         (Some(first), Some(last)) => {
             let span = last.genome_end - first.genome_start;
             // STAR floors at 0 when it applies the penalty (`stitchWindowAligns.cpp:224`),
-            // which keeps a killed transcript at score 0. Only the merged mates keep
-            // kills (see `keep_end_to_end_kills`); elsewhere the gate must reject them.
+            // which keeps a killed transcript in the window at score 0.
             let score = wt.score + scorer.genomic_length_penalty(span);
-            if scorer.keep_end_to_end_kills && scorer.score_genomic_length_log2_scale != 0.0 {
+            if scorer.score_genomic_length_log2_scale != 0.0 {
                 score.max(0)
             } else {
                 score
@@ -2797,12 +2796,10 @@ fn stitch_recurse(
                     }
                 };
 
-                // An end-to-end extension that ran into a chromosome boundary kills the
-                // transcript: it cannot reach the read's end, and it may not be clipped.
+                // An end-to-end extension that ran into a chromosome boundary does not
+                // drop the transcript: STAR keeps it unextended, at window score 0 once
+                // floored, where it still takes part in the window's dedup.
                 let killed = [&first_ext, &second_ext].map(|e| e.max_score == EXTEND_TO_END_KILL);
-                if killed.contains(&true) && !scorer.keep_end_to_end_kills {
-                    break 'leaf;
-                }
 
                 // Apply the extensions to wt
                 if first_ext.extend_len > 0 || second_ext.extend_len > 0 || killed.contains(&true) {
@@ -3865,7 +3862,6 @@ mod tests {
             intron_filter: crate::align::score::IntronFilter::default(),
             multimap_score_range: 1,
             record_all_window_transcripts: false,
-            keep_end_to_end_kills: false,
         };
         let cluster = SeedCluster {
             alignments: Vec::new(),
@@ -3990,7 +3986,6 @@ mod tests {
             intron_filter: crate::align::score::IntronFilter::default(),
             multimap_score_range: 1,
             record_all_window_transcripts: false,
-            keep_end_to_end_kills: false,
         };
         let cluster = SeedCluster {
             alignments: Vec::new(),
@@ -4385,7 +4380,6 @@ mod tests {
             intron_filter: crate::align::score::IntronFilter::default(),
             multimap_score_range: 1,
             record_all_window_transcripts: false,
-            keep_end_to_end_kills: false,
         };
 
         // Left overhang (prev.length) = 3, below min of 5
@@ -4433,7 +4427,6 @@ mod tests {
             intron_filter: crate::align::score::IntronFilter::default(),
             multimap_score_range: 1,
             record_all_window_transcripts: false,
-            keep_end_to_end_kills: false,
         };
 
         // Both overhangs >= 5

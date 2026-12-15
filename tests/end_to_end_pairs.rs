@@ -354,3 +354,29 @@ fn overlapping_mates_over_a_chromosome_edge_are_clipped_like_star() {
         }
     }
 }
+
+/// A short insert read through into adapter: each mate maps alone, and its end-to-end
+/// extension over the adapter takes the transcript's score down to 0 once the
+/// genomic-length penalty is added. STAR floors that score at 0
+/// (`stitchWindowAligns.cpp:221-225`), so no window transcript scores above 0 and
+/// `trBest` stays `trInit`: the read has no window and is "other"
+/// (`ReadAlign_stitchPieces.cpp:344`, `ReadAlign_mappedFilter.cpp:5`), not "too short".
+#[test]
+fn pair_whose_best_transcript_scores_zero_is_other() {
+    let g = genome();
+    // 40 bases of insert, then 60 of adapter matching the genome at its last 10.
+    let mate1 = mutated(&g[5000..5100], &(40..90).collect::<Vec<_>>());
+    let mate2 = reverse_complement(&mutated(&g[4940..5040], &(10..60).collect::<Vec<_>>()));
+    let (records, log) = run(&[&mate1, &mate2], &["--alignEndsType", "EndToEnd"]);
+    assert!(records.is_empty());
+    let count = |label: &str| {
+        log.lines()
+            .find(|l| l.contains(label))
+            .and_then(|l| l.split('|').nth(1))
+            .unwrap()
+            .trim()
+            .to_string()
+    };
+    assert_eq!(count("Number of reads unmapped: other"), "1");
+    assert_eq!(count("Number of reads unmapped: too short"), "0");
+}
