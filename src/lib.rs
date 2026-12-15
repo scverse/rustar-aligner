@@ -1106,7 +1106,15 @@ fn run_single_pass(
         n => anyhow::bail!("Invalid number of read files: {n} (expected 1 or 2)"),
     }?;
 
-    writer.finish()?;
+    // --outWigType bedGraph: STAR reads the signal back from the sorted BAM
+    // (`signalFromBAM`); the sorted writer hands over each record in that order.
+    if params.out_wig_bedgraph() {
+        let mut sig = crate::signal::Signal::new(&index.genome.chr_name, &index.genome.chr_length);
+        writer.finish_with(&mut |record| sig.add_record(record))?;
+        write_signal_tracks(&sig, params)?;
+    } else {
+        writer.finish()?;
+    }
 
     // Flush transcriptome BAM.
     if let Some(ref mut w) = tr_writer {
@@ -1393,12 +1401,6 @@ struct AlignmentBatchResults {
     unmapped_mate1: Vec<(String, Vec<u8>, Vec<u8>)>,
     /// Unmapped mate2 reads (PE only). Empty unless outReadsUnmapped=Fastx.
     unmapped_mate2: Vec<(String, Vec<u8>, Vec<u8>)>,
-    /// `--outWigType bedGraph` signal contributions: (transcript, is_second_mate)
-    /// per reported alignment. Empty unless enabled and the read/pair mapped within
-    /// the multimap limit. `signal_n_tr` is the shared NH for all of them
-    /// (transcripts.len() for SE, both_mapped.len() for PE).
-    signal_contrib: Vec<(crate::align::transcript::Transcript, bool)>,
-    signal_n_tr: usize,
 }
 
 impl AlignmentBatchResults {
@@ -1840,26 +1842,18 @@ fn extract_junction_keys(
 }
 
 /// Write the four `--outWigType bedGraph` stranded tracks (STAR's `Signal.{Unique,
-/// UniqueMultiple}.str{1,2}.out.bg`). No-op if `signal` is `None` (feature disabled).
+/// UniqueMultiple}.str{1,2}.out.bg`).
 /// RPM scales the `Unique` tracks by `1e6/nUniq` and `UniqueMultiple` by
 /// `1e6/(nUniq+nMult)` (STAR `signalFromBAM` `normFactor[0]` vs `[1]`); one norm
 /// for both would double `UniqueMultiple` when multimappers exist.
-fn write_signal_tracks(
-    signal: Option<&crate::signal::Signal>,
-    sig_n_uniq: u64,
-    sig_n_mult: u64,
-    params: &Parameters,
-) -> anyhow::Result<()> {
-    let Some(sig) = signal else {
-        return Ok(());
-    };
-    let norm_unique = if sig_n_uniq > 0 {
-        1.0e6 / sig_n_uniq as f64
+fn write_signal_tracks(sig: &crate::signal::Signal, params: &Parameters) -> anyhow::Result<()> {
+    let norm_unique = if sig.n_uniq > 0.0 {
+        1.0e6 / sig.n_uniq
     } else {
         0.0
     };
-    let norm_mult = if sig_n_uniq + sig_n_mult > 0 {
-        1.0e6 / (sig_n_uniq + sig_n_mult) as f64
+    let norm_mult = if sig.n_uniq + sig.n_mult > 0.0 {
+        1.0e6 / (sig.n_uniq + sig.n_mult)
     } else {
         0.0
     };
@@ -2152,9 +2146,7 @@ struct ReadWriters<'a, W: ?Sized> {
 
 /// The writer stage of the single-end and paired-end loops, on its own thread:
 /// writes the aligned batches in input order, then maps the reads BySJout held
-/// and writes those. `process` aligns a batch; `records_per_read` is what one
-/// read adds to the RPM counters (STAR `signalFromBAM` counts BAM records: 1 for
-/// a read, 2 for a pair).
+/// and writes those. `process` aligns a batch.
 #[allow(clippy::too_many_arguments)]
 fn run_writer_stage<W: AlignmentWriter + ?Sized, R>(
     params: &Parameters,
@@ -2162,20 +2154,12 @@ fn run_writer_stage<W: AlignmentWriter + ?Sized, R>(
     stats: &crate::stats::AlignmentStats,
     sj_stats1: &crate::junction::SpliceJunctionStats,
     batch_size: usize,
-    records_per_read: u64,
     mut outputs: ReadWriters<'_, W>,
     results: std::sync::mpsc::Receiver<BatchOut<AlignmentBatchResults>>,
     process: impl Fn(u64, &[R], Option<&Stage2>) -> BatchOut<AlignmentBatchResults>,
     unhold: impl Fn(HeldRead) -> (u64, R),
 ) -> anyhow::Result<()> {
     let mut tr_rng = tr_primary_rng(params);
-    // --outWigType bedGraph: the coverage signal + RPM counters are folded here
-    // (sequential, in chunk order): the Vec<f64> accumulator isn't safe to update
-    // from the parallel per-read closures.
-    let mut signal = params
-        .out_wig_bedgraph()
-        .then(|| crate::signal::Signal::new(&index.genome.chr_name, &index.genome.chr_length));
-    let (mut sig_n_uniq, mut sig_n_mult) = (0u64, 0u64);
     // Writes one read's results; a held read is handed back instead.
     let mut emit = |batch: AlignmentBatchResults| -> anyhow::Result<Option<HeldRead>> {
         // Chimeric alignments first, also for a held read: STAR detects
@@ -2193,20 +2177,6 @@ fn run_writer_stage<W: AlignmentWriter + ?Sized, R>(
         }
         if batch.held.is_some() {
             return Ok(batch.held);
-        }
-
-        // --outWigType bedGraph: fold this read's contribution.
-        if let Some(sig) = signal.as_mut()
-            && !batch.signal_contrib.is_empty()
-        {
-            if batch.signal_n_tr == 1 {
-                sig_n_uniq += records_per_read;
-            } else {
-                sig_n_mult += records_per_read;
-            }
-            for (tr, second_mate) in &batch.signal_contrib {
-                sig.add_transcript(&index.genome, tr, batch.signal_n_tr, *second_mate);
-            }
         }
 
         // Write SAM/BAM records
@@ -2264,9 +2234,6 @@ fn run_writer_stage<W: AlignmentWriter + ?Sized, R>(
             pending = rest;
         }
     }
-
-    // --outWigType bedGraph: write the four Signal.*.out.bg tracks.
-    write_signal_tracks(signal.as_ref(), sig_n_uniq, sig_n_mult, params)?;
 
     // Flush chimeric output if enabled
     if let Some(chim_writer) = outputs.chimeric.as_mut() {
@@ -2639,8 +2606,6 @@ fn align_reads_single_end<W: AlignmentWriter + ?Sized>(
                             transcriptome_records: TrRecords::default(),
                             unmapped_mate1: unmapped_m1,
                             unmapped_mate2: Vec::new(),
-                            signal_contrib: Vec::new(),
-                            signal_n_tr: 0,
                         });
                     }
 
@@ -2698,8 +2663,6 @@ fn align_reads_single_end<W: AlignmentWriter + ?Sized>(
                             transcriptome_records: TrRecords::default(),
                             unmapped_mate1: Vec::new(),
                             unmapped_mate2: Vec::new(),
-                            signal_contrib: Vec::new(),
-                            signal_n_tr: 0,
                         });
                     }
 
@@ -2720,8 +2683,6 @@ fn align_reads_single_end<W: AlignmentWriter + ?Sized>(
                                 transcriptome_records: TrRecords::default(),
                                 unmapped_mate1: Vec::new(),
                                 unmapped_mate2: Vec::new(),
-                                signal_contrib: Vec::new(),
-                                signal_n_tr: 0,
                             });
                         }
                     }
@@ -2742,20 +2703,6 @@ fn align_reads_single_end<W: AlignmentWriter + ?Sized>(
 
                     // Record junction statistics (per-read dedup, fix A)
                     record_read_junctions(&transcripts, &index, &sj_stats, is_unique);
-
-                    // --outWigType bedGraph: this read's coverage contribution is
-                    // its reported alignments (same set written to SAM: mapped and
-                    // within the multimap limit). signal_n_tr is the shared NH.
-                    let signal_n_tr = transcripts.len();
-                    let signal_contrib: Vec<(crate::align::transcript::Transcript, bool)> =
-                        if params.out_wig_bedgraph()
-                            && !transcripts.is_empty()
-                            && transcripts.len() <= max_multimaps
-                        {
-                            transcripts.iter().cloned().map(|t| (t, false)).collect()
-                        } else {
-                            Vec::new()
-                        };
 
                     // Build SAM records (no I/O, just construction).
                     let is_unmapped_se = transcripts.is_empty();
@@ -2852,8 +2799,6 @@ fn align_reads_single_end<W: AlignmentWriter + ?Sized>(
                         transcriptome_records,
                         unmapped_mate1: unmapped_m1,
                         unmapped_mate2: Vec::new(),
-                        signal_contrib,
-                        signal_n_tr,
                     })
                 })
                 .collect();
@@ -2892,7 +2837,6 @@ fn align_reads_single_end<W: AlignmentWriter + ?Sized>(
                 &stats_writer,
                 &sj_stats1_writer,
                 batch_size,
-                1,
                 ReadWriters {
                     writer,
                     tr_writer,
@@ -3730,8 +3674,6 @@ fn align_reads_paired_end<W: AlignmentWriter + ?Sized>(
                             transcriptome_records: TrRecords::default(),
                             unmapped_mate1: um1,
                             unmapped_mate2: um2,
-                            signal_contrib: Vec::new(),
-                            signal_n_tr: 0,
                         });
                     }
 
@@ -3796,8 +3738,6 @@ fn align_reads_paired_end<W: AlignmentWriter + ?Sized>(
                             transcriptome_records: TrRecords::default(),
                             unmapped_mate1: Vec::new(),
                             unmapped_mate2: Vec::new(),
-                            signal_contrib: Vec::new(),
-                            signal_n_tr: 0,
                         });
                     }
 
@@ -3825,8 +3765,6 @@ fn align_reads_paired_end<W: AlignmentWriter + ?Sized>(
                                 transcriptome_records: TrRecords::default(),
                                 unmapped_mate1: Vec::new(),
                                 unmapped_mate2: Vec::new(),
-                                signal_contrib: Vec::new(),
-                                signal_n_tr: 0,
                             });
                         }
                     }
@@ -3848,28 +3786,6 @@ fn align_reads_paired_end<W: AlignmentWriter + ?Sized>(
                     // both mates / several loci counts once.
                     let read_trs = pair_result_transcripts(&results);
                     record_read_junctions(read_trs, &index, &sj_stats, pair.is_unique);
-
-                    // --outWigType bedGraph: both-mapped pairs' reported alignments,
-                    // both mates per pair (mate1 sense, mate2 flipped). signal_n_tr is
-                    // the pair NH; each mate record is counted in the writer thread.
-                    let signal_n_tr = results.len();
-                    let signal_contrib: Vec<(crate::align::transcript::Transcript, bool)> =
-                        if params.out_wig_bedgraph()
-                            && !pair.both_mapped.is_empty()
-                            && pair.both_mapped.len() <= max_multimaps
-                        {
-                            pair.both_mapped
-                                .iter()
-                                .flat_map(|pa| {
-                                    [
-                                        (pa.mate1_transcript.clone(), false),
-                                        (pa.mate2_transcript.clone(), true),
-                                    ]
-                                })
-                                .collect()
-                        } else {
-                            Vec::new()
-                        };
 
                     // Build SAM records.
                     rules.build_records(
@@ -3998,8 +3914,6 @@ fn align_reads_paired_end<W: AlignmentWriter + ?Sized>(
                         transcriptome_records,
                         unmapped_mate1,
                         unmapped_mate2,
-                        signal_contrib,
-                        signal_n_tr,
                     })
                 })
                 .collect();
@@ -4042,7 +3956,6 @@ fn align_reads_paired_end<W: AlignmentWriter + ?Sized>(
                 &stats_writer,
                 &sj_stats1_writer,
                 batch_size,
-                2,
                 ReadWriters {
                     writer,
                     tr_writer,

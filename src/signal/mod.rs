@@ -1,10 +1,14 @@
 //! Coverage signal / `Signal.*.out.bg` bedGraph output (STAR `signalFromBAM.cpp`,
 //! `--outWigType bedGraph`, stranded).
 //!
-//! Ported from STAR-rs `crates/star-align/src/star_wig.rs`. Per strand (str1 =
-//! forward, str2 = reverse) two tracks accumulate: `Unique` (only `NH == 1`
-//! reads, +1 per covered base) and `UniqueMultiple` (every reported alignment,
-//! `+1/NH`). bedGraph intervals are emitted wherever the coverage changes.
+//! The bedGraph writer was first ported from STAR-rs
+//! `crates/star-align/src/star_wig.rs`. Per strand (str1 = forward, str2 =
+//! reverse) two tracks accumulate: `Unique` (only `NH == 1` records, +1 per
+//! covered base) and `UniqueMultiple` (every record, `+1/NH`). bedGraph
+//! intervals are emitted wherever the coverage changes. Like STAR, which reads
+//! them back from `Aligned.sortedByCoord.out.bam`, the tracks are folded from
+//! the sorted BAM's records, in its order, as they are written
+//! ([`Signal::add_record`]).
 //!
 //! Only `--outWigType bedGraph` (stranded, full-length) is implemented, matching
 //! STAR-rs's own align-time scope: `wiggle`, `--outWigStrand Unstranded`, and the
@@ -13,8 +17,10 @@
 //! rustar-aligner implement at align time. `Parameters::validate` rejects them
 //! loudly rather than silently emitting the wrong tracks.
 
-use crate::align::transcript::Transcript;
-use crate::genome::Genome;
+use noodles::sam::alignment::record::cigar::op::Kind;
+use noodles::sam::alignment::record::data::field::Tag;
+use noodles::sam::alignment::record_buf::RecordBuf;
+use noodles::sam::alignment::record_buf::data::field::Value;
 
 /// Per-chromosome coverage for the two strands, `Unique` and `UniqueMultiple` tracks.
 pub struct Signal {
@@ -22,6 +28,10 @@ pub struct Signal {
     per_chr: Vec<[(Vec<f64>, Vec<f64>); 2]>,
     chr_len: Vec<usize>,
     chr_name: Vec<String>,
+    /// STAR's RPM counters: records with `NH == 1`, and the sum of `1/NH` over
+    /// records with `NH > 1`.
+    pub n_uniq: f64,
+    pub n_mult: f64,
 }
 
 impl Signal {
@@ -40,59 +50,61 @@ impl Signal {
             per_chr,
             chr_len,
             chr_name: chr_name.to_vec(),
+            n_uniq: 0.0,
+            n_mult: 0.0,
         }
     }
 
-    /// Accumulate covered genomic `M`-blocks (chr-local `(start, len)`) on one strand
-    /// with `NH = n_tr`: `+1` to `Unique` iff `n_tr == 1`, always `+1/n_tr` to
-    /// `UniqueMultiple`. Introns and deletions are simply the gaps between blocks.
-    pub fn add_blocks(
-        &mut self,
-        chr: usize,
-        strand: usize,
-        blocks: &[(usize, usize)],
-        n_tr: usize,
-    ) {
+    /// Fold one record of the coordinate-sorted BAM, as STAR's `signalFromBAM`
+    /// does while reading `Aligned.sortedByCoord.out.bam`. The per-base `+= 1/NH`
+    /// must follow the BAM's record order: a sum of the same weights in another
+    /// order can differ in the last bit, and the bedGraph splits a run on any
+    /// change of value.
+    pub fn add_record(&mut self, record: &RecordBuf) {
+        let Some(chr) = record.reference_sequence_id() else {
+            return; // unmapped (`tid < 0`)
+        };
+        let flags = record.flags().bits();
+        let nh = record
+            .data()
+            .get(&Tag::ALIGNMENT_HIT_COUNT)
+            .and_then(Value::as_int);
+        // RPM counters (`signalFromBAM.cpp:22-30`): every record on a reference.
+        match nh {
+            Some(1) => self.n_uniq += 1.0,
+            Some(n) if n > 1 => self.n_mult += 1.0 / n as f64,
+            _ => {}
+        }
+        // Coverage (`:139-194`): duplicates skipped, no NH means NH=1, NH=0 skipped.
+        if flags & 0x400 != 0 {
+            return;
+        }
+        let nh = nh.unwrap_or(1);
+        if nh == 0 {
+            return;
+        }
+        let strand = usize::from((flags & 0x10 != 0) == (flags & 0x80 == 0));
         let (uniq, umult) = {
             let s = &mut self.per_chr[chr][strand];
             (&mut s.0, &mut s.1)
         };
-        let w = 1.0 / n_tr as f64;
-        for &(g0, len) in blocks {
-            for p in g0..g0 + len {
-                if n_tr == 1 {
-                    uniq[p] += 1.0;
+        let w = 1.0 / nh as f64;
+        let mut g = record.alignment_start().map_or(0, |p| usize::from(p) - 1);
+        for op in record.cigar().as_ref() {
+            match op.kind() {
+                Kind::Deletion | Kind::Skip => g += op.len(),
+                Kind::Match => {
+                    for p in g..g + op.len() {
+                        if nh == 1 {
+                            uniq[p] += 1.0;
+                        }
+                        umult[p] += w;
+                    }
+                    g += op.len();
                 }
-                umult[p] += w;
+                _ => {}
             }
         }
-    }
-
-    /// Accumulate one reported alignment (`tr`) with `NH = n_tr`. Only exon blocks
-    /// are covered; introns/deletions between exons are skipped by the block's
-    /// genomic jump. `second_mate` selects STAR's `iStrand` rule (`signalFromBAM.cpp`):
-    /// `iStrand = is_reverse == is_not_second_mate` — mate1 (and SE) use the
-    /// alignment's own strand directly, mate2's is flipped.
-    pub fn add_transcript(
-        &mut self,
-        genome: &Genome,
-        tr: &Transcript,
-        n_tr: usize,
-        second_mate: bool,
-    ) {
-        let cs = genome.chr_start[tr.chr_idx];
-        let blocks: Vec<(usize, usize)> = tr
-            .exons
-            .iter()
-            .map(|ex| {
-                (
-                    (ex.genome_start - cs) as usize,
-                    (ex.genome_end - ex.genome_start) as usize,
-                )
-            })
-            .collect();
-        let strand = usize::from(tr.is_reverse != second_mate);
-        self.add_blocks(tr.chr_idx, strand, &blocks, n_tr);
     }
 
     /// bedGraph text for one track (`unique = true` for the `Unique` track, else
@@ -177,32 +189,26 @@ pub(crate) fn fmt_g6(v: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::align::transcript::Exon;
-    use noodles::sam::alignment::record::cigar::{Op, op::Kind};
+    use noodles::sam::alignment::record::Flags;
+    use noodles::sam::alignment::record::cigar::Op;
 
-    fn tr_fwd(chr_idx: usize, genome_start: u64, len: u64) -> Transcript {
-        Transcript {
-            output_rank: 0,
-            chr_idx,
-            genome_start,
-            genome_end: genome_start + len,
-            is_reverse: false,
-            exons: vec![Exon {
-                genome_start,
-                genome_end: genome_start + len,
-                read_start: 0,
-                read_end: len as usize,
-                i_frag: 0,
-            }],
-            cigar: vec![Op::new(Kind::Match, len as usize)],
-            score: len as i32 - 1,
-            n_mismatch: 0,
-            n_gap: 0,
-            n_junction: 0,
-            junction_motifs: vec![],
-            junction_annotated: vec![],
-            junction_strand: vec![],
-        }
+    /// A record on chr 0 at 0-based `start` with `cigar` and `NH = nh`.
+    fn rec(start: usize, cigar: &[(Kind, usize)], flags: u16, nh: i32) -> RecordBuf {
+        RecordBuf::builder()
+            .set_flags(Flags::from(flags))
+            .set_reference_sequence_id(0)
+            .set_alignment_start((start + 1).try_into().unwrap())
+            .set_cigar(cigar.iter().map(|&(k, l)| Op::new(k, l)).collect())
+            .set_data(
+                [(Tag::ALIGNMENT_HIT_COUNT, Value::from(nh))]
+                    .into_iter()
+                    .collect(),
+            )
+            .build()
+    }
+
+    fn sig() -> Signal {
+        Signal::new(&["chrI".to_string()], &[100])
     }
 
     #[test]
@@ -217,44 +223,76 @@ mod tests {
     }
 
     #[test]
-    fn add_blocks_unique_and_multi() {
-        let mut sig = Signal::new(&["chrI".to_string()], &[100]);
-        sig.add_blocks(0, 0, &[(10, 5)], 1);
-        assert_eq!(sig.bedgraph(true, 0), "chrI\t10\t15\t1\n");
-        assert_eq!(sig.bedgraph(false, 0), "chrI\t10\t15\t1\n");
+    fn unique_and_multimapper_weights() {
+        let mut s = sig();
+        s.add_record(&rec(10, &[(Kind::Match, 5)], 0, 1));
+        s.add_record(&rec(20, &[(Kind::Match, 2)], 0, 2));
+        assert_eq!(s.bedgraph(true, 0), "chrI\t10\t15\t1\n");
+        assert_eq!(s.bedgraph(false, 0), "chrI\t10\t15\t1\nchrI\t20\t22\t0.5\n");
+        assert_eq!((s.n_uniq, s.n_mult), (1.0, 0.5));
     }
 
     #[test]
-    fn add_blocks_multimapper_splits_weight() {
-        let mut sig = Signal::new(&["chrI".to_string()], &[100]);
-        sig.add_blocks(0, 0, &[(10, 2)], 2);
-        // Not unique -> no Unique track contribution, UniqueMultiple gets 1/2.
-        assert_eq!(sig.bedgraph(true, 0), "");
-        assert_eq!(sig.bedgraph(false, 0), "chrI\t10\t12\t0.5\n");
+    fn cigar_gaps_and_clips() {
+        let mut s = sig();
+        // 2S3M1I2M4N2M1D1M: soft clip and insertion take no genome, N and D skip it.
+        let cigar = [
+            (Kind::SoftClip, 2),
+            (Kind::Match, 3),
+            (Kind::Insertion, 1),
+            (Kind::Match, 2),
+            (Kind::Skip, 4),
+            (Kind::Match, 2),
+            (Kind::Deletion, 1),
+            (Kind::Match, 1),
+        ];
+        s.add_record(&rec(10, &cigar, 0, 1));
+        assert_eq!(
+            s.bedgraph(true, 0),
+            "chrI\t10\t15\t1\nchrI\t19\t21\t1\nchrI\t22\t23\t1\n"
+        );
     }
 
     #[test]
-    fn add_transcript_mate2_strand_is_flipped() {
-        let mut sig = Signal::new(&["chrI".to_string()], &[100]);
-        let genome = crate::genome::Genome {
-            transform_blocks: None,
-            sequence: vec![].into(),
-            n_genome: 100,
-            n_genome_real: 100,
-            n_chr_real: 1,
-            chr_name: vec!["chrI".to_string()],
-            chr_length: vec![100],
-            chr_start: vec![0],
-        };
-        let tr = tr_fwd(0, 10, 5); // forward alignment
-        // SE / mate1: forward alignment -> str1 (strand 0).
-        sig.add_transcript(&genome, &tr, 1, false);
-        assert_eq!(sig.bedgraph(true, 0), "chrI\t10\t15\t1\n");
-        assert_eq!(sig.bedgraph(true, 1), "");
-        // mate2: forward alignment -> flipped to str2 (strand 1).
-        let mut sig2 = Signal::new(&["chrI".to_string()], &[100]);
-        sig2.add_transcript(&genome, &tr, 1, true);
-        assert_eq!(sig2.bedgraph(true, 0), "");
-        assert_eq!(sig2.bedgraph(true, 1), "chrI\t10\t15\t1\n");
+    fn strand_from_flags_and_skipped_records() {
+        let mut s = sig();
+        s.add_record(&rec(10, &[(Kind::Match, 1)], 0x40, 1)); // mate1 forward: str1
+        s.add_record(&rec(20, &[(Kind::Match, 1)], 0x80, 1)); // mate2 forward: str2
+        s.add_record(&rec(30, &[(Kind::Match, 1)], 0x10, 1)); // SE reverse: str2
+        s.add_record(&rec(40, &[(Kind::Match, 1)], 0x80 | 0x10, 1)); // mate2 reverse: str1
+        s.add_record(&rec(50, &[(Kind::Match, 1)], 0x400, 1)); // duplicate: no coverage
+        s.add_record(&rec(60, &[(Kind::Match, 1)], 0, 0)); // NH=0: nothing
+        assert_eq!(s.bedgraph(true, 0), "chrI\t10\t11\t1\nchrI\t40\t41\t1\n");
+        assert_eq!(s.bedgraph(true, 1), "chrI\t20\t21\t1\nchrI\t30\t31\t1\n");
+        // The duplicate still counts for RPM, as in STAR's counting pass.
+        assert_eq!(s.n_uniq, 5.0);
+    }
+
+    /// STAR's `I 2051546 2051547 9.99368` + `I 2051547 2051549 9.99368` (C. elegans,
+    /// issue #407): the same weights summed in record order give two doubles, so
+    /// STAR writes two runs with one printed value. Summed per read they are equal.
+    #[test]
+    fn runs_follow_sorted_record_order() {
+        let (a, b) = (1.0 / 3.0, 1.0 / 4.0);
+        let sum = |w: &[f64]| w.iter().fold(0.0, |acc, x| acc + x);
+        let at0: Vec<f64> = [vec![a; 20], vec![b; 13]].concat();
+        let at1: Vec<f64> = [vec![a; 19], vec![b; 13], vec![a]].concat();
+        assert_ne!(sum(&at0), sum(&at1));
+
+        let mut s = sig();
+        // 19 NH=3 over both bases, one NH=3 over base 10 only, 13 NH=4 over both,
+        // then one NH=3 starting at base 11: sorted by start, like the BAM.
+        for _ in 0..19 {
+            s.add_record(&rec(10, &[(Kind::Match, 2)], 0, 3));
+        }
+        s.add_record(&rec(10, &[(Kind::Match, 1)], 0, 3));
+        for _ in 0..13 {
+            s.add_record(&rec(10, &[(Kind::Match, 2)], 0, 4));
+        }
+        s.add_record(&rec(11, &[(Kind::Match, 1)], 0, 3));
+        assert_eq!(
+            s.bedgraph(false, 0),
+            "chrI\t10\t11\t9.91667\nchrI\t11\t12\t9.91667\n"
+        );
     }
 }
