@@ -225,7 +225,7 @@ The yeast reads are `seqtk sample -s100` 1,000,000-pair subsamples of ERR1238969
 Beyond the [residual differences](#residual-differences) above:
 
 - **SmartSeq** (`--soloType SmartSeq`) runs, but its output is far from STARsolo's: only `Gene/raw` is written, and its counts differ.
-- **`--soloCBwhitelist None`** writes no count matrices yet.
+- **`--soloCBwhitelist None`** has not been compared with STAR for `--soloCellReadStats` and the `Transcript3p` feature.
 - **`CB_UMI_Complex`** barcode matching differs from STAR's for some rejected reads ([DIVERGENCE.md §3.4](DIVERGENCE.md)), and `EditDist_2` matching isn't implemented.
 - **Not implemented** (rejected with an error): `--outWigType wiggle`, `--outWigStrand Unstranded`, `--chimOutType SeparateSAMold`, `--outSAMfilter KeepOnlyAddedReferences` / `KeepAllAddedReferences`, `--readFilesType SAM`, `--soloCBtype String`, `--soloBarcodeMate 2`.
 - **`--genomeLoad`** is accepted but has no effect: the index is always memory-mapped, and STAR's shared-memory modes aren't implemented.

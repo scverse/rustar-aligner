@@ -1180,6 +1180,11 @@ impl VelocytoRecords {
         })
     }
 
+    /// The cells the records' barcodes matched, ascending.
+    pub fn cells(&self) -> impl Iterator<Item = u32> + '_ {
+        (0..self.cells.len() as u32 * 64).filter(|&cb| self.detected(cb))
+    }
+
     /// Whether a record's barcode matched cell `cb`.
     pub fn detected(&self, cb: u32) -> bool {
         self.cells
@@ -1557,9 +1562,7 @@ impl SoloContext {
                     log::info!("STARsolo: {} whitelist barcodes loaded", wl.len());
                     wl
                 }
-                None => CbWhitelist::NoWhitelist {
-                    len: params.solo_cb_len as usize,
-                },
+                None => CbWhitelist::no_whitelist(params.solo_cb_len as usize),
             }
         };
 
@@ -1819,7 +1822,11 @@ impl SoloContext {
     /// its cDNA mates' clipped qualities (STAR's `qualHist`, bases at or above
     /// `readQualityScoreBase + 30`).
     pub fn record_qualities(&self, barcode_q30: (u64, u64), mates: &[&[u8]]) {
-        self.stats.add_q30(barcode_q30.0, barcode_q30.1);
+        // Without a whitelist STAR sums no barcode read stats, so its Q30 is
+        // 0/0 (`Solo.cpp:53-60`).
+        if !matches!(self.whitelist, CbWhitelist::NoWhitelist { .. }) {
+            self.stats.add_q30(barcode_q30.0, barcode_q30.1);
+        }
         for q in mates {
             let q30 = q.iter().filter(|&&b| b >= 33 + 30).count() as u64;
             self.rna_q30[0].fetch_add(q30, Ordering::Relaxed);

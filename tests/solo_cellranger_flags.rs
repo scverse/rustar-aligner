@@ -140,7 +140,13 @@ fn run_solo(
         "--soloType",
         "CB_UMI_Simple",
         "--soloCBwhitelist",
-        dir.join("whitelist.txt").to_str().unwrap(),
+        // No whitelist file: `None`.
+        if dir.join("whitelist.txt").exists() {
+            dir.join("whitelist.txt").to_str().unwrap().to_string()
+        } else {
+            "None".to_string()
+        }
+        .as_str(),
         "--soloCBstart",
         "1",
         "--soloCBlen",
@@ -388,4 +394,33 @@ fn a_barcode_between_two_cells_needs_a_decisive_posterior() {
     // 60 against 1: 60/61 = 0.98, so the ambiguous read joins CB as a third
     // molecule.
     assert_eq!(run(60, 1, "decisive"), 3);
+}
+
+#[test]
+fn without_a_whitelist_the_cells_are_the_barcodes_with_counted_reads() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let (fasta, gtf) = write_fixture(root);
+    let genome_dir = root.join("genome");
+    build_index(&fasta, &gtf, &genome_dir);
+
+    // A third barcode has reads only outside the genes: STAR leaves it out of
+    // the matrix, whose barcodes are the others, sorted.
+    write_reads(
+        root,
+        &[
+            (G1.0, CB.to_string(), "ACGTACGTAC", 2),
+            (G1.0, CB.to_string(), "TGCATGCATG", 2),
+            (G2.0, DECOY_CB.to_string(), "GGTTCCAAGG", 2),
+            (12_000, "CCCCAAAAGGGGTTTT".to_string(), "ACGTACGTAC", 2),
+        ],
+    );
+    fs::remove_file(root.join("whitelist.txt")).unwrap();
+    // The default 1MM_multi match type needs no whitelist either, as in STAR.
+    let counts = run_solo(root, &genome_dir, &gtf, "none", &[]);
+    assert_eq!(counts.get("G1"), Some(&2));
+    assert_eq!(counts.get("G2"), Some(&1));
+    let barcodes =
+        fs::read_to_string(root.join("out_none/Solo.out/Gene/raw/barcodes.tsv")).unwrap();
+    assert_eq!(barcodes, format!("{CB}\n{DECOY_CB}\n"));
 }
