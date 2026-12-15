@@ -1144,25 +1144,24 @@ pub fn align_paired_read(
                 };
                 let m1_span = m1.genome_end - m1.genome_start;
                 let m2_span = m2.genome_end - m2.genome_start;
-                let combined_span =
-                    m1.genome_end.max(m2.genome_end) - m1.genome_start.min(m2.genome_start);
-                let combined_wt_score = (m1.score - scorer.genomic_length_penalty(m1_span))
-                    + (m2.score - scorer.genomic_length_penalty(m2_span))
-                    + scorer.genomic_length_penalty(combined_span);
                 let is_proper_pair = check_proper_pair(&m1, &m2, params);
                 let insert_size = calculate_insert_size(&m1, &m2);
-                converted.push(PairedAlignmentResult::BothMapped(Box::new(
-                    PairedAlignment {
-                        output_rank: 0,
-                        mate1_transcript: m1,
-                        mate2_transcript: m2,
-                        mate1_region: (0, len1),
-                        mate2_region: (0, len2),
-                        is_proper_pair,
-                        insert_size,
-                        combined_wt_score,
-                    },
-                )));
+                let mut pair = PairedAlignment {
+                    output_rank: 0,
+                    combined_wt_score: (m1.score - scorer.genomic_length_penalty(m1_span))
+                        + (m2.score - scorer.genomic_length_penalty(m2_span)),
+                    mate1_transcript: m1,
+                    mate2_transcript: m2,
+                    mate1_region: (0, len1),
+                    mate2_region: (0, len2),
+                    is_proper_pair,
+                    insert_size,
+                };
+                // STAR's alignScore takes the length penalty over first exon start to last
+                // exon end in transcript order (Transcript_alignScore.cpp:55-58), not the
+                // pair's extent: shorter when the mates protrude past each other.
+                pair.combined_wt_score += scorer.genomic_length_penalty(pair.star_g_length());
+                converted.push(PairedAlignmentResult::BothMapped(Box::new(pair)));
             }
             if !converted.is_empty() {
                 pe_overlap_replaced = true;

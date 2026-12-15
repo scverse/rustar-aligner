@@ -76,6 +76,11 @@ Sections commonly used: Features, Bug fixes, Other changes.
   read's window order, and the primary is the first best-scoring one, without
   the shorter-span tie-break of stitched pairs, as in STAR. On the same
   C. elegans pairs, 25 multimapping pairs had another primary or order.
+- `--peOverlapNbasesMin`: the score of a merged pair takes its genomic-length
+  penalty over STAR's span, first exon start to last exon end in transcript
+  order, not over the pair's extent. Mates that protrude past each other
+  (mate 1 at 749391, mate 2 at 749281, 150 bases each) score `AS:i:287` as in
+  STAR, not 286.
 
 - `--alignMatesGapMax` limits the gap between the mates, as in STAR, not the
   fragment span. A pair with mates at 33713 and 33997 (gap 184) was reported
