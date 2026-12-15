@@ -16,7 +16,7 @@ use std::io::Write as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::align::read_align::PairedAlignment;
+use crate::align::read_align::{PairedAlignment, PairedAlignmentResult};
 use crate::align::transcript::Transcript;
 use crate::error::Error;
 use crate::genome::Genome;
@@ -470,37 +470,44 @@ impl GeneCounts {
         self.count_unique_hit(&transcripts[0], transcripts[0].is_reverse, gene_ann);
     }
 
-    /// Count a paired-end fragment. `n_alignments` counts single-mate alignments too.
+    /// Count a paired-end fragment from its alignments, single-mate ones included
+    /// (STAR `geneCountsAddAlign(nTr, trMult)`).
     ///
-    /// - `n_alignments > 1` → N_multimapping
-    /// - no pair among them → N_unmapped
-    /// - one pair → unique; union of exon overlaps from both mates,
-    ///   strand determined by mate1
-    pub fn count_pe_read(
-        &self,
-        both_mapped: &[&PairedAlignment],
-        n_alignments: usize,
-        gene_ann: &GeneAnnotation,
-    ) {
-        if n_alignments > 1 {
-            self.n_multimapping.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        if both_mapped.is_empty() {
-            self.n_unmapped.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-
-        let pair: &PairedAlignment = both_mapped[0];
-        // Union of all genes overlapping either mate.
-        let mut all_genes = gene_ann.overlapping_genes(&pair.mate1_transcript);
-        let genes2 = gene_ann.overlapping_genes(&pair.mate2_transcript);
-        all_genes.extend_from_slice(&genes2);
+    /// - none → N_unmapped
+    /// - more than one → N_multimapping
+    /// - one → unique: the genes of its mates' exons, on the strand of STAR's
+    ///   read (mate 1's; a mate-2-only alignment is on the reverse of mate 2's)
+    pub fn count_pe_read(&self, results: &[PairedAlignmentResult], gene_ann: &GeneAnnotation) {
+        let (mut all_genes, read_is_rev) = match results {
+            [] => {
+                self.n_unmapped.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            [PairedAlignmentResult::BothMapped(pair)] => {
+                let mut genes = gene_ann.overlapping_genes(&pair.mate1_transcript);
+                genes.extend(gene_ann.overlapping_genes(&pair.mate2_transcript));
+                (genes, pair.mate1_transcript.is_reverse)
+            }
+            [
+                PairedAlignmentResult::HalfMapped {
+                    mapped_transcript: tr,
+                    mate1_is_mapped,
+                },
+            ] => (
+                gene_ann.overlapping_genes(tr),
+                if *mate1_is_mapped {
+                    tr.is_reverse
+                } else {
+                    !tr.is_reverse
+                },
+            ),
+            _ => {
+                self.n_multimapping.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        };
         all_genes.sort_unstable();
         all_genes.dedup();
-
-        // Strand is determined by mate1.
-        let read_is_rev = pair.mate1_transcript.is_reverse;
         self.apply_three_columns(&all_genes, read_is_rev, gene_ann);
     }
 
@@ -734,11 +741,17 @@ impl QuantContext {
         }
     }
 
-    /// Count a read pair in every enabled quantification.
-    pub fn count_pe_read(&self, both_mapped: &[&PairedAlignment], n_alignments: usize) {
+    /// Count a read pair in every enabled quantification; `both_mapped` are the
+    /// pairs among its `results`.
+    pub fn count_pe_read(
+        &self,
+        both_mapped: &[&PairedAlignment],
+        results: &[PairedAlignmentResult],
+    ) {
+        let n_alignments = results.len();
         if let Some(g) = &self.gene {
             if let Some(c) = &g.counts {
-                c.count_pe_read(both_mapped, n_alignments, &g.gene_ann);
+                c.count_pe_read(results, &g.gene_ann);
             }
             if let Some(c) = g.coverage.as_ref().filter(|_| n_alignments == 1) {
                 c.coverage.count_pe_read(both_mapped, &g.gene_ann);

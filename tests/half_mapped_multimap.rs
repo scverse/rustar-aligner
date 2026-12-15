@@ -266,14 +266,28 @@ fn mates_that_cannot_pair_are_two_alignments() {
     assert_eq!(run.tag(1, "NH"), "2");
 }
 
-/// Not compared with STAR: its `--quantMode` fails on this machine. By the rule
-/// that an alignment count above one is a multimapper.
 #[test]
 fn repeat_mate_counts_as_multimapping_in_gene_counts() {
     let run = run(&copy(), &no_mate(), &["--quantMode", "GeneCounts"]);
     let genes = run.genes.unwrap();
     assert!(genes.contains("N_multimapping\t1\t1\t1"), "{genes}");
     assert!(genes.contains("N_unmapped\t0\t0\t0"), "{genes}");
+}
+
+#[test]
+fn single_mate_counts_in_gene_counts_on_the_read_strand() {
+    let g = genome();
+    // A lone mate 1 reads the gene's strand; a lone mate 2 at the same place reads
+    // the other one, as STAR's read is mate 1 + mate 2 reverse-complemented.
+    for (mate1, mate2, expected) in [
+        (g[6500..6600].to_vec(), no_mate(), "g1\t1\t1\t0"),
+        (no_mate(), g[6500..6600].to_vec(), "g1\t1\t0\t1"),
+    ] {
+        let run = run(&mate1, &mate2, &["--quantMode", "GeneCounts"]);
+        let genes = run.genes.unwrap();
+        assert!(genes.contains(expected), "{genes}");
+        assert!(genes.contains("N_unmapped\t0\t0\t0"), "{genes}");
+    }
 }
 
 /// STARsolo, the barcode read being mate 1's first 28 bases.

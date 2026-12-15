@@ -46,6 +46,10 @@ Sections commonly used: Features, Bug fixes, Other changes.
   records of an unmapped pair under `--outSAMunmapped Within` keep mate 1's clipped barcode
   bases in SEQ and QUAL, as STAR writes the reads as they were read. 79 records of 50k
   C. elegans pairs lacked them.
+- `--quantMode GeneCounts`, paired-end: a read whose one alignment is a single mate is
+  counted on that mate's genes, on the strand of STAR's read (a lone mate 2 counts on the
+  reverse of its own strand), instead of under `N_unmapped`. On 50k C. elegans pairs,
+  `N_unmapped` was 5938 where STAR has 79, and 329 gene lines differed.
 - The four alignment residuals of DIVERGENCE.md §5 are fixed. On the parity
   suite's yeast (10k and 100k, SE and PE, chimeric, `--outSAMunmapped
   Within`), human chr21 (SE, PE) and fusion runs, alignments, `SJ.out.tab`
