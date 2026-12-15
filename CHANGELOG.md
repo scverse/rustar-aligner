@@ -123,6 +123,9 @@ Sections commonly used: Features, Bug fixes, Other changes.
   code has no case). `Unmapped.out.mate*` has the read's letters too, for
   FASTQ and FASTA input. Reads in plain `ACGTN`, the usual case, take no
   extra work.
+- A junction near the genome's start or end no longer stops the run. `sjdb flanking window ... donor underflows` was fatal, for a GTF at `genomeGenerate` and for a novel junction after pass 1 of a two-pass run, while the same flank on a later contig simply read spacers. A flank before the genome's start reads spacers, and one past its end reads what STAR reads there: the reverse strand at `genomeGenerate`, the index's own junction flanks and then spacers at mapping. A junction closer to the genome's start than `--sjdbOverhang` aligns at its own coordinates: the donor was placed `--sjdbOverhang` minus the start bases too far right. See `DIVERGENCE.md` §3.5.
+- On-the-fly insertion that drops an old junction rebuilds the SAindex. It used to keep stale values, which misdirected seeds and could panic mid-alignment.
+- A damaged index is refused at load. A short `SA` or `SAindex` used to read as zeros or panic mid-run, and garbage in `chrLength.txt` or `chrStart.txt` panicked. See `DIVERGENCE.md` §4.10.
 
 ### Other changes
 
