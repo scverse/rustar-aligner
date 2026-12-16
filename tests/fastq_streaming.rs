@@ -44,7 +44,8 @@ fn genome() -> &'static [u8] {
 fn index() -> &'static (TempDir, PathBuf) {
     static INDEX: OnceLock<(TempDir, PathBuf)> = OnceLock::new();
     INDEX.get_or_init(|| {
-        let dir = TempDir::new().unwrap();
+        // Exercise path quoting in align_in_bash even in a checkout without spaces.
+        let dir = TempDir::with_prefix("streaming test ").unwrap();
         let fasta = dir.path().join("genome.fa");
         let mut f = fs::File::create(&fasta).unwrap();
         f.write_all(b">chr1\n").unwrap();
@@ -151,14 +152,13 @@ fn align_in_bash(work: &Path, args: &str) -> Output {
     let (_, genome_dir) = index();
     let bin = assert_cmd::cargo::cargo_bin!("rustar-aligner");
     // `exec`: on a timeout, the aligner itself is what gets killed.
-    let script = format!(
-        "exec {} --runMode alignReads --runThreadN 1 --genomeDir {} {args}",
-        bin.display(),
-        genome_dir.display(),
-    );
+    let script =
+        format!(r#"exec "$1" --runMode alignReads --runThreadN 1 --genomeDir "$2" {args}"#);
     assert_cmd::Command::new("bash")
         .current_dir(work)
-        .args(["-c", &script])
+        .args(["-c", &script, "bash"])
+        .arg(bin)
+        .arg(genome_dir)
         .timeout(TIMEOUT)
         .output()
         .unwrap()
@@ -603,13 +603,14 @@ fn plain_stream_cut_mid_read_is_an_error_and_on_a_boundary_is_not() {
     assert_eq!(input_reads(dir.path()), 3);
 }
 
-/// An executable script standing for a decompressor.
-fn command_script(dir: &Path, body: &str) -> String {
+/// The command runs in `dir`, so the shell need not parse the temporary path.
+fn command_script(dir: &Path, body: &str) -> &'static str {
     use std::os::unix::fs::PermissionsExt;
-    let path = dir.join("decompress.sh");
+    let cmd = "./decompress.sh";
+    let path = dir.join(cmd);
     fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-    path.to_str().unwrap().to_owned()
+    cmd
 }
 
 /// `zcat` on a cut file writes what it could, then exits non-zero. Complete
@@ -617,12 +618,12 @@ fn command_script(dir: &Path, body: &str) -> String {
 #[test]
 fn readfilescommand_failure_is_an_error() {
     let (r1, _) = fastq(50);
-    let dir = TempDir::new().unwrap();
+    let dir = TempDir::with_prefix("command test ").unwrap();
     let cmd = command_script(dir.path(), "cat \"$1\"\nexit 3");
     fs::write(dir.path().join("in"), &r1).unwrap();
     let out = align(
         dir.path(),
-        &["--readFilesCommand", &cmd, "--readFilesIn", "in"],
+        &["--readFilesCommand", cmd, "--readFilesIn", "in"],
     );
     assert_failed(&out, dir.path(), "failed");
     assert!(String::from_utf8_lossy(&out.stderr).contains("exit status: 3"));
@@ -644,7 +645,7 @@ fn readfilescommand_success_and_early_stop_are_not_errors() {
     fs::write(dir.path().join("in"), &r1).unwrap();
     assert_ok(&align(
         dir.path(),
-        &["--readFilesCommand", &cmd, "--readFilesIn", "in"],
+        &["--readFilesCommand", cmd, "--readFilesIn", "in"],
     ));
     assert_eq!(input_reads(dir.path()), 50);
 
@@ -662,7 +663,7 @@ fn readfilescommand_success_and_early_stop_are_not_errors() {
             "--readMapNumber",
             "10",
             "--readFilesCommand",
-            &cmd,
+            cmd,
             "--readFilesIn",
             "in",
         ],
