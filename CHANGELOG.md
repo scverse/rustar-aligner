@@ -13,6 +13,10 @@ Sections commonly used: Features, Bug fixes, Other changes.
 
 ### Bug fixes
 
+- STARsolo `Solo.out/SJ/raw/features.tsv` is a symlink to `SJ.out.tab` by absolute path, as
+  STAR makes it (`SoloFeature_outputResults.cpp:45-61`), instead of a copy. With
+  `--soloOutGzip yes` (no STAR counterpart) it stays a gzipped file.
+
 - An annotated junction is no longer subject to `--alignIntronMax`. STAR stitches the two
   halves of a junction-insert hit through the annotated junction before any gap test
   (`stitchAlignToTranscript.cpp:18-34`), so a read across an annotated intron longer than

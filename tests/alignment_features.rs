@@ -1559,6 +1559,15 @@ fn test_starsolo_sj_feature() {
     let sj_tab = fs::read_to_string(output_dir.join("SJ.out.tab")).unwrap();
     // SJ feature file mirrors SJ.out.tab and contains exactly the one junction.
     assert_eq!(features, sj_tab, "SJ features.tsv must equal SJ.out.tab");
+    // STAR makes it an absolute symlink to SJ.out.tab, not a copy.
+    #[cfg(unix)]
+    {
+        let target = fs::read_link(sj_raw.join("features.tsv")).expect("features.tsv is a symlink");
+        assert!(
+            target.is_absolute() && target.ends_with("SJ.out.tab"),
+            "{target:?}"
+        );
+    }
     assert_eq!(features.lines().count(), 1, "expected one junction");
     assert!(
         features.starts_with("chr1\t10051\t10250\t"),
