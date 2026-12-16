@@ -9,11 +9,15 @@ than one thread STAR writes reads in a thread-dependent order. Tables are compar
 line: IDENTICAL (same bytes), SAME-SET (same lines, different order) or DIFFER.
 """
 import collections
+from contextlib import closing
 import filecmp
 import gzip
+import heapq
+from itertools import zip_longest
 import os
 import subprocess
 import sys
+import tempfile
 
 # Differ by design: command line, version strings, paths.
 INDEX_SKIP = {"Log.out", "genomeParameters.txt"}
@@ -31,27 +35,83 @@ def timing(path):
         return "n/a"
 
 
-def records(path, ignore_primary=False):
-    out = subprocess.run(["samtools", "view", path], capture_output=True, text=True,
-                         check=True).stdout
-    by_read = collections.defaultdict(collections.Counter)
-    for line in out.splitlines():
-        f = line.split("\t")
-        if ignore_primary:
-            f[1] = str(int(f[1]) & ~0x100)
-        by_read[f[0]]["\t".join(f)] += 1
-    return by_read
+def records(path):
+    cmd = ["samtools", "view", path]
+    # Keep stderr out of the pipe so a noisy child cannot block stdout.
+    with tempfile.TemporaryFile(mode="w+") as err, subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=err, text=True) as proc:
+        try:
+            # Finish the last line of each block before splitting it.
+            while chunk := proc.stdout.read(64 * 1024):
+                yield from (chunk + proc.stdout.readline()).splitlines()
+        except BaseException:
+            # Stop the child if either stream fails or the caller stops early.
+            proc.kill()
+            raise
+        if proc.wait():
+            err.seek(0)
+            raise subprocess.CalledProcessError(proc.returncode, cmd, stderr=err.read())
 
 
-def compare_records(a, b, ignore_primary=False):
-    ra, rb = records(a, ignore_primary), records(b, ignore_primary)
-    n_a = sum(sum(c.values()) for c in ra.values())
-    n_b = sum(sum(c.values()) for c in rb.values())
-    same = sum(sum((ra[q] & rb[q]).values()) for q in ra.keys() & rb.keys())
-    reads = ra.keys() | rb.keys()
-    differ = sorted(q for q in reads if ra.get(q) != rb.get(q))
-    return (f"records {n_a}/{n_b}, identical {same}; reads {len(reads)}, "
-            f"differing {len(differ)}" + (f" (e.g. {', '.join(differ[:3])})" if differ else ""))
+def adjust(delta, line, step):
+    count = delta.get(line, 0) + step
+    if count:
+        delta[line] = count
+    else:
+        del delta[line]
+
+
+def record_summary(n_a, n_b, reads_a, delta):
+    # Each match consumes two lines. Names unique to b are all in delta.
+    same = (n_a + n_b - sum(map(abs, delta.values()))) // 2
+    differ = {line.partition("\t")[0] for line in delta}
+    n_reads = len(reads_a) + len(differ - reads_a)
+    examples = heapq.nsmallest(3, differ)
+    return (f"records {n_a}/{n_b}, identical {same}; reads {n_reads}, "
+            f"differing {len(differ)}" + (f" (e.g. {', '.join(examples)})" if differ else ""))
+
+
+def record_reports(a, b, include_masked=False):
+    # Each line includes its read name. Keep only unmatched copies:
+    # positive counts for a, negative for b. Order does not affect the result.
+    delta = {}
+    reads_a = set()
+    flags = set()
+    n_a = n_b = 0
+    with closing(records(a)) as left, closing(records(b)) as right:
+        for x, y in zip_longest(left, right):
+            if x is not None:
+                n_a += 1
+                if include_masked:
+                    fields = x.split("\t", 2)
+                    reads_a.add(fields[0])
+                    # Every exact match occurs on the left. Check its flag
+                    # even though the row won't be in delta.
+                    flags.add(fields[1] if len(fields) > 1 else "")
+                else:
+                    reads_a.add(x.partition("\t")[0])
+            if y is not None:
+                n_b += 1
+            if x == y:
+                continue
+            if x is not None:
+                adjust(delta, x, 1)
+            if y is not None:
+                adjust(delta, y, -1)
+
+    yield record_summary(n_a, n_b, reads_a, delta)
+    if include_masked:
+        # Every exact match is still a match after masking. Only unmatched
+        # rows can cancel further.
+        for flag in flags:
+            int(flag)
+        masked = {}
+        while delta:
+            line, count = delta.popitem()
+            fields = line.split("\t", 2)
+            fields[1] = str(int(fields[1]) & ~0x100)
+            adjust(masked, "\t".join(fields), count)
+        yield record_summary(n_a, n_b, reads_a, masked)
 
 
 def lines(path):
@@ -97,11 +157,11 @@ def align(a, b, name):
         if not os.path.exists(pb):
             print(f"   {f}: missing from rustar-aligner")
             continue
-        print(f"   {f}: {compare_records(pa, pb)}")
-        if f == "Aligned.toTranscriptome.out.bam":
-            # STAR draws the primary from a per-thread RNG stream (DIVERGENCE.md 1.1).
-            print(f"   {f} ignoring the 0x100 flag: "
-                  f"{compare_records(pa, pb, ignore_primary=True)}")
+        # Also compare without the primary assignment (DIVERGENCE.md 1.1).
+        include_masked = f == "Aligned.toTranscriptome.out.bam"
+        for i, report in enumerate(record_reports(pa, pb, include_masked)):
+            label = " ignoring the 0x100 flag" if i else ""
+            print(f"   {f}{label}: {report}")
     for f in TABLES:
         pa, pb = os.path.join(a, f), os.path.join(b, f)
         if os.path.exists(pa):
