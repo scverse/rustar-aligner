@@ -708,6 +708,27 @@ fn compare_seq_to_genome(
     (match_len, false)
 }
 
+/// Prefetch for a binary-search probe that may come next: the genome bytes
+/// at `mid` (its SA entry was prefetched a step earlier) and the SA entries of
+/// the two probes after it. Hint only; the search reads nothing from here.
+#[inline]
+fn prefetch_probe(index: &GenomeIndex, lo: usize, mid: usize, hi: usize, l: usize) {
+    let sa = &index.suffix_array;
+    let (pos, is_reverse) = sa.decode(sa.get(mid));
+    let n = if is_reverse {
+        index.genome.n_genome as usize
+    } else {
+        0
+    };
+    index.genome.sequence.prefetch(pos as usize + n + l);
+    if lo + 1 < mid {
+        sa.prefetch(median_uint2(lo, mid));
+    }
+    if mid + 1 < hi {
+        sa.prefetch(median_uint2(mid, hi));
+    }
+}
+
 /// Find maximum mappable prefix length within SA range [sa_start, sa_end).
 /// Binary searches the range while extending match length, then narrows to
 /// all positions matching the maximum length.
@@ -754,10 +775,10 @@ fn max_mappable_length(
         // comparison runs. Whichever branch is taken below, its midpoint is one
         // of these two. Hint only — does not change results.
         if i1 + 1 < i3 {
-            index.suffix_array.prefetch(median_uint2(i1, i3));
+            prefetch_probe(index, i1, median_uint2(i1, i3), i3, l);
         }
         if i3 + 1 < i2 {
-            index.suffix_array.prefetch(median_uint2(i3, i2));
+            prefetch_probe(index, i3, median_uint2(i3, i2), i2, l);
         }
         let comp3;
         (l3, comp3) = compare_seq_to_genome(read_seq, read_pos, index, i3, l);
@@ -872,6 +893,11 @@ fn find_mult_range(
     // compareSeqToGenome is called with N=l3 (not remaining), matching STAR
     while (ib + 1 < ia) || (ia + 1 < ib) {
         let ic = median_uint2(ia, ib);
+        for (lo, hi) in [(ia.min(ic), ia.max(ic)), (ic.min(ib), ic.max(ib))] {
+            if lo + 1 < hi {
+                prefetch_probe(index, lo, median_uint2(lo, hi), hi, lb);
+            }
+        }
         let (lc, _) = compare_seq_to_genome(read_seq, read_pos, index, ic, lb);
 
         if lc >= l3 {
