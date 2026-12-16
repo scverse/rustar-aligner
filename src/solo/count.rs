@@ -1885,9 +1885,16 @@ pub fn write_gene_matrix(
             .map(|(i, &k)| (k, i as u32))
             .collect();
         // features.tsv = the SJ.out.tab lines (same sorted order as the rows).
-        write_file(&sj_dir.join(&features_name), gzip, |w| {
-            sjs.write_sj_lines(w, genome, params).map(|_| ())
-        })?;
+        // STAR sym-links it to SJ.out.tab by absolute path
+        // (`SoloFeature_outputResults.cpp:45-61`); a gzipped one has to be a file.
+        let features_path = sj_dir.join(&features_name);
+        if gzip || !cfg!(unix) {
+            write_file(&features_path, gzip, |w| {
+                sjs.write_sj_lines(w, genome, params).map(|_| ())
+            })?;
+        } else {
+            link_sj_out_tab(&features_path, params)?;
+        }
         write_barcodes(
             &sj_dir.join(&barcodes_name),
             &ctx.whitelist,
@@ -2675,6 +2682,23 @@ fn write_one_barcode(
 /// `barcodes.tsv`: full whitelist in sorted order (matches the raw matrix
 /// columns). Lists millions of lines, so the writer is buffered and the barcode
 /// is unpacked into a reused scratch buffer (no per-line allocation).
+/// `Solo.out/SJ/raw/features.tsv` as STAR makes it: a symlink to `SJ.out.tab`,
+/// by the prefix's absolute path, or the working directory + prefix if relative.
+fn link_sj_out_tab(link: &Path, params: &crate::params::Parameters) -> Result<(), Error> {
+    let mut target = params.output_path("SJ.out.tab");
+    if target.is_relative() {
+        let cwd = std::env::current_dir().map_err(|e| Error::io(e, "."))?;
+        target = cwd.join(target);
+    }
+    match std::fs::remove_file(link) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(Error::io(e, link)),
+        _ => {}
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target, link).map_err(|e| Error::io(e, link))?;
+    Ok(())
+}
+
 fn write_barcodes(path: &Path, whitelist: &CbWhitelist, n: usize, gzip: bool) -> Result<(), Error> {
     let len = whitelist.barcode_len();
     write_file(path, gzip, |w| {
