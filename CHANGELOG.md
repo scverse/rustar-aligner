@@ -13,6 +13,10 @@ Sections commonly used: Features, Bug fixes, Other changes.
 
 ### Bug fixes
 
+- STARsolo `Solo.out/SJ/raw/features.tsv` is a symlink to `SJ.out.tab` by absolute path, as
+  STAR makes it (`SoloFeature_outputResults.cpp:45-61`), instead of a copy. With
+  `--soloOutGzip yes` (no STAR counterpart) it stays a gzipped file.
+
 - A pair with one aligned mate is no longer reported as one unique location. Single-mate
   alignments now compete with pairs for the score range, the primary and `NH`, and pass the
   same `mappedFilter` and `--outFilterMultimapNmax` checks: a mate in a 3-copy repeat gets
