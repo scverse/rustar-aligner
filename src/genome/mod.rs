@@ -50,6 +50,30 @@ impl GenomeSeq {
         }
     }
 
+    /// Software-prefetch the byte behind [`base`](Self::base)`(i)`. Hint only:
+    /// out-of-range positions are ignored and nothing is dereferenced.
+    #[inline]
+    pub fn prefetch(&self, i: usize) {
+        let (buf, j): (&[u8], usize) = match self {
+            GenomeSeq::Owned(v) => (v, i),
+            GenomeSeq::Mapped { fwd, n_genome } => {
+                let n = *n_genome;
+                (
+                    fwd,
+                    if i < n {
+                        i
+                    } else {
+                        (2 * n).wrapping_sub(1 + i)
+                    },
+                )
+            }
+        };
+        if j < buf.len() {
+            // SAFETY: j is in bounds; prefetch never dereferences.
+            crate::cpu::prefetch_read(unsafe { buf.as_ptr().add(j) });
+        }
+    }
+
     /// A resolved, `Copy` view of this sequence for hot per-base loops.
     ///
     /// [`base`](Self::base) has to re-inspect the `GenomeSeq` discriminant on

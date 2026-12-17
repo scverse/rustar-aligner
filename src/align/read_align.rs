@@ -771,24 +771,23 @@ pub fn align_paired_read(
     // computed from the whole combined read (`Lread`, ReadAlign_mapOneRead.cpp:41-42):
     // min(50, 1.0 × (Lread − 1)). With the mate's own length instead, a mate of 50
     // bases or fewer got an extra start that STAR never makes.
-    let mut combined_seeds = Seed::find_seeds_at(
-        &combined_read[..len1],
-        0,
+    let mut mates = Seed::find_seeds_frags(
+        &[
+            (&combined_read[..len1], 0, debug_name),
+            (
+                &combined_read[len1 + 1..],
+                len1 + 1,
+                if debug_pe { debug_name } else { "" },
+            ),
+        ],
         combined_len,
         index,
         params.seed_map_min,
         params,
-        debug_name,
-    )?;
-    let mut m2_seeds = Seed::find_seeds_at(
-        &combined_read[len1 + 1..],
-        len1 + 1,
-        combined_len,
-        index,
-        params.seed_map_min,
-        params,
-        if debug_pe { debug_name } else { "" },
-    )?;
+    )
+    .into_iter();
+    let mut combined_seeds = mates.next().unwrap()?;
+    let mut m2_seeds = mates.next().unwrap()?;
     for s in &mut m2_seeds {
         s.read_pos += len1 + 1;
     }

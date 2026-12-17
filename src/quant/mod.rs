@@ -580,7 +580,8 @@ impl GeneCounts {
 
     /// Write `ReadsPerGene.out.tab` in STAR's format.
     pub fn write_output(&self, path: &Path, gene_ann: &GeneAnnotation) -> Result<(), Error> {
-        let mut file = std::fs::File::create(path).map_err(|e| Error::io(e, path))?;
+        let mut file =
+            std::io::BufWriter::new(std::fs::File::create(path).map_err(|e| Error::io(e, path))?);
 
         macro_rules! wl {
             ($($arg:tt)*) => {
@@ -615,7 +616,7 @@ impl GeneCounts {
             );
         }
 
-        Ok(())
+        file.flush().map_err(|e| Error::io(e, path))
     }
 
     /// Run 3 independent counting passes on a pre-computed set of overlapping genes.

@@ -131,6 +131,7 @@ impl PackedArray {
     ///
     /// # Returns
     /// The value at the specified index
+    #[inline]
     pub fn read(&self, index: usize) -> u64 {
         assert!(index < self.length);
 

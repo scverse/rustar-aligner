@@ -3102,6 +3102,19 @@ impl Parameters {
         self.out_sam_splicing_status == "Yes"
     }
 
+    /// True when a run reads the index's transcript tables (`transcriptInfo.tab`
+    /// and friends): every quantification output, the `sp` tag and STARsolo.
+    /// Without one of these the tables (hundreds of MB on a mammalian index)
+    /// are not loaded.
+    pub fn needs_transcript_models(&self) -> bool {
+        self.quant_gene_counts()
+            || self.quant_gene_coverage()
+            || self.quant_transcriptome_sam()
+            || self.quant_gene_splicing()
+            || self.out_sam_splicing_status()
+            || self.solo_enabled()
+    }
+
     /// True when a single-cell run is requested (`--soloType` != None).
     pub fn solo_enabled(&self) -> bool {
         self.solo_type != SoloType::None
