@@ -651,6 +651,19 @@ impl SaIndex {
         (1u64 << (self.gstrand_bit + 1)) - 1
     }
 
+    /// Software-prefetch the entry [`hierarchical_lookup`](Self::hierarchical_lookup)
+    /// reads first for this k-mer (hint only).
+    #[inline]
+    pub fn prefetch(&self, kmer_idx: u64, k: u32) {
+        let lind = k.min(self.nbases);
+        if lind == 0 {
+            return;
+        }
+        let ind = kmer_idx >> (2 * k.saturating_sub(self.nbases));
+        let pos = self.genome_sa_index_start[(lind - 1) as usize] + ind;
+        self.data.prefetch(pos as usize);
+    }
+
     /// Hierarchical SAindex lookup (STAR's maxMappableLength2strands approach).
     ///
     /// Starts with full k-mer at level min(k, nbases), progressively shortens
