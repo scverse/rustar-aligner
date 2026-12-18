@@ -1,0 +1,3 @@
+node_modules/
+*.pdf
+!rustar-aligner_JOBIM2027_A0.pdf

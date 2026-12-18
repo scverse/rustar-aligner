@@ -1,0 +1,143 @@
+{
+ "authorsRuns": [
+  [
+   "James M. Ferguson¹, ",
+   false
+  ],
+  [
+   "Benjamin Demaille²",
+   true
+  ],
+  [
+   ", Phil Ewels³, Ilan Gold⁴, Philipp Angerer⁵, Jonathan Manning³, Lukas Heumos⁵, Rob Patro⁶",
+   false
+  ]
+ ],
+ "affiliations": "¹ Genomic Technologies Group, Garvan Institute of Medical Research, Sydney, Australia · ² Université Paris Cité, Inserm U1266, Institute of Psychiatry and Neuroscience of Paris (IPNP), Paris, France · ³ Seqera, Barcelona, Spain · ⁴ scverse · ⁵ Institute of Computational Biology, Helmholtz Munich, Neuherberg, Germany · ⁶ Department of Computer Science and UMIACS, University of Maryland, College Park, USA · underlined: presenting author",
+ "provisional": false,
+ "why": "STAR is the reference RNA-seq aligner: it opens nf-core/rnaseq, ENCODE and most single-cell workflows. It is written in C++ by a single maintainer, and its output can change with the number of threads. rustar-aligner brings it to Rust so it can replace STAR without touching a pipeline.",
+ "heroRows": [
+  [
+   "Genome index",
+   true
+  ],
+  [
+   "Read alignments",
+   true
+  ],
+  [
+   "Splice junctions",
+   true
+  ],
+  [
+   "Gene counts",
+   false
+  ],
+  [
+   "Fusion reads",
+   true
+  ],
+  [
+   "Single-cell matrices",
+   true
+  ]
+ ],
+ "heroDiff": "0 differences",
+ "heroFoot": "Every output file compared with STAR's, on public yeast, human, fusion and single-cell data",
+ "speedup": "1.9×",
+ "rssDown": "2.1×",
+ "statFoot": "rustar-aligner main branch plus pending speed and parity work, not the v0.1.0 release · full human genome · 32.5 M read pairs · 16 threads",
+ "limits": "490 of 32.5 M reads still differ, 400 of them at a single mitochondrial site; every one is tracked. Sorted BAM output is 2.6× faster but still needs more memory than STAR.",
+ "reproText": "Full human genome, 2 M read pairs. Each tool ran at 1, 4, 8 and 16 threads, twice at 16; every output is compared with that tool's own 1-thread run. Numbers: records whose primary alignment moved.",
+ "reproTake": "rustar-aligner writes byte-identical files at every thread count. STAR does not, even between two identical runs.",
+ "benchNote": "rustar-aligner main (a41c6ff) plus pending speed and parity work, not v0.1.0. Apple M4 Max, 16 threads. Memory is mostly the human index itself (30 GB on disk), which both tools load whole. GRCh38 + GENCODE (10x 2024-A). Bulk: ERR188021, 32.5 M pairs, median of 3 runs for alignment. Single-cell: pbmc_1k_v3. † Index: main 3158cd3, built on Linux (Homebrew STAR lacks OpenMP).",
+ "beyond": [
+  "Single-cell results straight to AnnData",
+  "Direct hand-off to salmon, no intermediate BAM",
+  "Faster reading of compressed reads"
+ ],
+ "logos": [
+  "garvan",
+  "upc",
+  "inserm",
+  "ipnp",
+  "seqera",
+  "scverse",
+  "helmholtz",
+  "umd"
+ ],
+ "headline": "Can you rewrite STAR without changing a single read?",
+ "heroSub": "Real reads on the human gene CCT8. Top: STAR. Bottom: rustar-aligner, drawn as a mirror.",
+ "heroCaption": "Human chr21, GEUVADIS ERR188021 (2 M reads, 75 bp). Every primary alignment inside the window, read with GenomicAlignments, drawn with ggplot2, cowplot and ggtranscript.",
+ "yesLine": "On a full human sample, 99.998 % of reads align exactly as with STAR:",
+ "chips": [
+  [
+   "Genome & suffix array",
+   true
+  ],
+  [
+   "Reads  99.998 %",
+   false
+  ],
+  [
+   "Splice junctions  99.99 %",
+   false
+  ],
+  [
+   "Gene counts  99.97 %",
+   false
+  ],
+  [
+   "Fusion junctions  99.998 %",
+   false
+  ],
+  [
+   "Single-cell matrix",
+   true
+  ]
+ ],
+ "reproTitle": "Same result, every run",
+ "bubbles": [
+  [
+   "Faithful.",
+   "STAR's algorithms, ported as written and checked file by file."
+  ],
+  [
+   "Reproducible.",
+   "The same result at any thread count."
+  ],
+  [
+   "Work in progress.",
+   "Not production-ready yet. That is the goal."
+  ],
+  [
+   "Part of scverse, here for the long run.",
+   "Community-maintained, built to be supported for years."
+  ]
+ ],
+ "install": "cargo install --git https://github.com/scverse/rustar-aligner",
+ "next": "Next: v0.2 parity · v0.3 tested in nf-core · v0.4 speed · v0.5 paper",
+ "bigLabels": [
+  "faster alignment",
+  "less memory to build the index"
+ ],
+ "answer": "Almost.",
+ "scTitle": "Single-cell: Cell Ranger's answer, in two minutes",
+ "scText": [
+  [
+   "10x pbmc_1k_v3, 66.6 M reads. ",
+   false
+  ],
+  [
+   "rustar-aligner's matrix is byte-identical to STARsolo's",
+   true
+  ],
+  [
+   " and matches Cell Ranger 10.0.0 (1,220 of 1,221 cells shared). STARsolo 166 s · rustar-aligner 122 s · alevin-fry 52 s (+ 125 s index). STARsolo “can replicate the results of, but is considerably faster than CellRanger” (Kaminow et al. 2021).",
+   false
+  ]
+ ],
+ "installNote": "Builds the current main branch; the pending speed and parity work is not in it yet. crates.io still serves v0.1.0.",
+ "soonTitle": "Coming soon: speed",
+ "soonText": "Performance work has only just begun: so far the effort went into matching STAR read for read. Profiling already points to large gains, starting with BAM writing."
+}

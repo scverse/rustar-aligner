@@ -1,0 +1,15 @@
+tool,mode,rep,wall_s,rss_kb,cpu_pct,exit
+star,align,1,198.53,31834388,605,0
+rustar,align,1,393.01,29243496,454,0
+star,align,2,201.65,31830164,606,0
+rustar,align,2,383.11,29233208,468,0
+star,align,3,197.42,31833164,604,0
+rustar,align,3,400.62,29216560,450,0
+star,quant,1,408.4,33161076,363,0
+rustar,quant,1,504.42,29491004,497,0
+star,wasp,1,196.68,32631968,721,0
+rustar,wasp,1,423.04,29287032,506,0
+star,chim,1,196.31,31838668,624,0
+rustar,chim,1,388.67,29241020,495,0
+star,sorted,1,155.3,31823480,892,0
+rustar,sorted,1,601.98,56142400,393,0
