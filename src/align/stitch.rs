@@ -185,11 +185,12 @@ fn extend_alignment_cached(
         n_mm_prev,
         (len_prev as u32) << 2 | u32::from(direction > 0) << 1 | u32::from(extend_to_end),
     );
-    if let Some(&(extend_len, max_score, n_mismatch)) = jcache.ext.get(&key) {
+    if let Some(&(extend_len, max_score, n_mismatch, exhausted)) = jcache.ext.get(&key) {
         return ExtendResult {
             extend_len: extend_len as usize,
             max_score,
             n_mismatch,
+            exhausted,
         };
     }
     let r = extend_alignment(
@@ -206,9 +207,10 @@ fn extend_alignment_cached(
         extend_to_end,
     );
     if jcache.ext.len() < MEMO_EXTENSIONS_MAX {
-        jcache
-            .ext
-            .insert(key, (r.extend_len as u32, r.max_score, r.n_mismatch));
+        jcache.ext.insert(
+            key,
+            (r.extend_len as u32, r.max_score, r.n_mismatch, r.exhausted),
+        );
     }
     r
 }
@@ -222,6 +224,10 @@ struct ExtendResult {
     max_score: i32,
     /// Number of mismatches in the extended region
     n_mismatch: u32,
+    /// The walk ran out of bases (read end, spacer, genome edge) rather than
+    /// breaking on the mismatch limit, and no point past `extend_len` scored
+    /// above `max_score`: re-extending from the new end finds nothing.
+    exhausted: bool,
 }
 
 /// Extend alignment from a boundary into flanking sequence, mirroring STAR's extendAlign().
@@ -260,6 +266,7 @@ fn extend_alignment(
             extend_len: 0,
             max_score: 0,
             n_mismatch: 0,
+            exhausted: true,
         };
     }
 
@@ -298,6 +305,7 @@ fn extend_alignment(
                         extend_len: 0,
                         max_score: EXTEND_TO_END_KILL,
                         n_mismatch: n_mm_max + 1,
+                        exhausted: false,
                     };
                 }
                 genome_start - 1 - i as u64
@@ -308,6 +316,7 @@ fn extend_alignment(
                     extend_len: 0,
                     max_score: EXTEND_TO_END_KILL,
                     n_mismatch: n_mm_max + 1,
+                    exhausted: false,
                 };
             }
             // Chromosome boundary: cannot extend to the read end here.
@@ -316,6 +325,7 @@ fn extend_alignment(
                     extend_len: 0,
                     max_score: EXTEND_TO_END_KILL,
                     n_mismatch: n_mm_max + 1,
+                    exhausted: false,
                 };
             }
             // No extension through the inter-mate spacer. Checked after the
@@ -341,12 +351,14 @@ fn extend_alignment(
                 extend_len: ext_len,
                 max_score: score,
                 n_mismatch: n_mm,
+                exhausted: false,
             }
         } else {
             ExtendResult {
                 extend_len: 0,
                 max_score: 0,
                 n_mismatch: 0,
+                exhausted: false,
             }
         };
     }
@@ -356,6 +368,10 @@ fn extend_alignment(
     let mut best_len: usize = 0;
     let mut best_mm: u32 = 0;
     let mut n_mm = 0u32;
+    // See `ExtendResult::exhausted`: no mismatch-limit break, and no score above
+    // `max_score` refused by the record limit since the last record.
+    let mut broke = false;
+    let mut refused = false;
 
     for i in 0..max_extend {
         // Calculate read and genome positions based on direction
@@ -416,6 +432,9 @@ fn extend_alignment(
                     max_score = score;
                     best_len = i + 1;
                     best_mm = n_mm;
+                    refused = false;
+                } else {
+                    refused = true;
                 }
             }
         } else {
@@ -426,12 +445,14 @@ fn extend_alignment(
             let break_limit_f =
                 (p_mm_max * (len_prev.saturating_add(max_extend)) as f64).min(n_mm_max as f64);
             if total_mm as f64 >= break_limit_f {
+                broke = true;
                 break;
             }
             n_mm += 1;
             score -= 1;
         }
     }
+    let exhausted = !broke && !refused;
 
     // Only accept extension if it has positive score
     if max_score > 0 {
@@ -439,12 +460,14 @@ fn extend_alignment(
             extend_len: best_len,
             max_score,
             n_mismatch: best_mm,
+            exhausted,
         }
     } else {
         ExtendResult {
             extend_len: 0,
             max_score: 0,
             n_mismatch: 0,
+            exhausted,
         }
     }
 }
@@ -1204,6 +1227,13 @@ pub(crate) struct WorkingTranscript {
     /// transcript of the window is compared against them.
     pub(crate) window_score: i32,
     pub(crate) mapped_len: u32,
+    /// Left and right: the window leaf's extension of that end was
+    /// [`ExtendResult::exhausted`], so `finalize_transcript` need not extend it again.
+    pub(crate) ext_exhausted: [bool; 2],
+    /// Left and right: re-extending that end from where the leaf left it walks
+    /// the leaf's own walk on with the same mismatch limits, as long as no
+    /// extension before it in `finalize_transcript` moved the transcript.
+    pub(crate) ext_cont: [bool; 2],
 }
 
 impl WorkingTranscript {
@@ -1225,6 +1255,8 @@ impl WorkingTranscript {
             genome_end: 0,
             window_score: 0,
             mapped_len: 0,
+            ext_exhausted: [false; 2],
+            ext_cont: [false; 2],
         }
     }
 }
@@ -2075,29 +2107,34 @@ pub(crate) fn finalize_transcript(
         extend_len: 0,
         max_score: 0,
         n_mismatch: 0,
+        exhausted: true,
     };
 
     let (left_extend, right_extend) = if !original_is_reverse {
         // Forward: extend left (5') first, then right (3')
-        let left = if alignment_start > 0 && !no_left_ext {
-            extend_alignment(
-                read_seq,
-                alignment_start,
-                wt.genome_start,
-                -1,
-                alignment_start,
-                wt.n_mismatch,
-                transcript_len,
-                scorer.n_mm_max,
-                scorer.p_mm_max,
-                index,
-                false, // --alignEndsType was applied in the stitcher
-            )
-        } else {
-            zero_extend.clone()
-        };
+        let left =
+            if alignment_start > 0 && !no_left_ext && !(wt.ext_exhausted[0] || wt.ext_cont[0]) {
+                extend_alignment(
+                    read_seq,
+                    alignment_start,
+                    wt.genome_start,
+                    -1,
+                    alignment_start,
+                    wt.n_mismatch,
+                    transcript_len,
+                    scorer.n_mm_max,
+                    scorer.p_mm_max,
+                    index,
+                    false, // --alignEndsType was applied in the stitcher
+                )
+            } else {
+                zero_extend.clone()
+            };
         let transcript_len_after_first = transcript_len + left.extend_len;
-        let right = if alignment_end < read_seq.len() && !no_right_ext {
+        let right = if alignment_end < read_seq.len()
+            && !no_right_ext
+            && !(wt.ext_exhausted[1] || wt.ext_cont[1] && left.extend_len == 0)
+        {
             extend_alignment(
                 read_seq,
                 alignment_end,
@@ -2117,7 +2154,10 @@ pub(crate) fn finalize_transcript(
         (left, right)
     } else {
         // Reverse: extend right (5') first, then left (3')
-        let right = if alignment_end < read_seq.len() && !no_right_ext {
+        let right = if alignment_end < read_seq.len()
+            && !no_right_ext
+            && !(wt.ext_exhausted[1] || wt.ext_cont[1])
+        {
             extend_alignment(
                 read_seq,
                 alignment_end,
@@ -2135,7 +2175,10 @@ pub(crate) fn finalize_transcript(
             zero_extend.clone()
         };
         let transcript_len_after_first = transcript_len + right.extend_len;
-        let left = if alignment_start > 0 && !no_left_ext {
+        let left = if alignment_start > 0
+            && !no_left_ext
+            && !(wt.ext_exhausted[0] || wt.ext_cont[0] && right.extend_len == 0)
+        {
             extend_alignment(
                 read_seq,
                 alignment_start,
@@ -2736,6 +2779,7 @@ fn stitch_recurse(
                     extend_len: 0,
                     max_score: 0,
                     n_mismatch: 0,
+                    exhausted: true,
                 };
 
                 let do_left_first = !original_is_reverse;
@@ -2983,6 +3027,26 @@ fn stitch_recurse(
                     let mut recorded = wt.clone();
                     recorded.window_score = wt_score;
                     recorded.mapped_len = wt_len;
+                    recorded.ext_exhausted = if do_left_first {
+                        [first_ext.exhausted, second_ext.exhausted]
+                    } else {
+                        [second_ext.exhausted, first_ext.exhausted]
+                    };
+                    // The first end's limits counted neither end's extension;
+                    // finalize's count both, so they agree only when the
+                    // second end did not move. The second end's counted the first.
+                    let (first_e2e, second_e2e) = if do_left_first {
+                        (extend_left_to_end, extend_right_to_end)
+                    } else {
+                        (extend_right_to_end, extend_left_to_end)
+                    };
+                    let cont_first = !first_e2e && second_ext.extend_len == 0;
+                    let cont_second = !second_e2e;
+                    recorded.ext_cont = if do_left_first {
+                        [cont_first, cont_second]
+                    } else {
+                        [cont_second, cont_first]
+                    };
                     transcripts.insert(pos, recorded);
                     transcripts.truncate(max_transcripts);
                 }
@@ -3303,6 +3367,14 @@ pub(crate) fn split_combined_wt(
             genome_end: m1_genome_end,
             window_score: 0,
             mapped_len: 0,
+            // Only a mate's outer end is the pair's end the leaf extended.
+            ext_exhausted: if stitch_is_reverse {
+                [false, wt.ext_exhausted[1]]
+            } else {
+                [wt.ext_exhausted[0], false]
+            },
+            // The pair's mismatches over one mate's length: not the leaf's limits.
+            ext_cont: [false; 2],
         },
         WorkingTranscript {
             exons: m2_exons,
@@ -3321,6 +3393,12 @@ pub(crate) fn split_combined_wt(
             genome_end: m2_genome_end,
             window_score: 0,
             mapped_len: 0,
+            ext_exhausted: if stitch_is_reverse {
+                [wt.ext_exhausted[0], false]
+            } else {
+                [false, wt.ext_exhausted[1]]
+            },
+            ext_cont: [false; 2],
         },
     ))
 }
