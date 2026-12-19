@@ -1973,6 +1973,8 @@ impl SoloContext {
             self.strand,
             want_exon,
             want_body,
+            // region/antisense are read only by these two reports.
+            self.region_stats.is_some() || self.cell_read_stats.is_some(),
             self.want_multi,
         );
 

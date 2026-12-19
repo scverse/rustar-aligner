@@ -491,6 +491,9 @@ fn assignment_of(sense_genes: &[usize]) -> GeneAssignment {
 /// Classify a read in one pass: sense-strand `Gene`/`GeneFull` assignments plus
 /// the CellRanger-style positional region + antisense flag. `want_exon` /
 /// `want_body` skip the corresponding overlap query when a feature is not needed.
+/// `want_region` turns on the exon-overlap query, whose only use is `region`; with
+/// it false, `region` is `None`.
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
 pub fn classify_read(
     transcripts: &[Transcript],
     gene_ann: &GeneAnnotation,
@@ -498,6 +501,7 @@ pub fn classify_read(
     strand: SoloStrand,
     want_exon: bool,
     want_body: bool,
+    want_region: bool,
     want_multi: bool,
 ) -> ReadClass {
     if transcripts.is_empty() {
@@ -540,7 +544,7 @@ pub fn classify_read(
                     );
                 }
                 for tr in transcripts {
-                    if want_exon {
+                    if want_exon && want_region && !exon_any {
                         gene_ann.overlapping_genes_into(tr, &mut raw);
                         exon_any |= !raw.is_empty();
                     }
@@ -561,7 +565,7 @@ pub fn classify_read(
                 body_s.sort_unstable();
                 body_s.dedup();
 
-                let region = if want_exon && want_body {
+                let region = if want_exon && want_body && want_region {
                     Some(if exon_any {
                         Region::Exonic
                     } else if body_any {
@@ -625,6 +629,7 @@ pub fn assign_gene_se(
         strand,
         want_exon,
         !want_exon,
+        false,
         false,
     );
     match feature {
@@ -1113,6 +1118,7 @@ mod tests {
                 SoloStrand::Forward,
                 true,
                 true,
+                true,
                 false,
             )
         };
@@ -1145,6 +1151,7 @@ mod tests {
                 SoloStrand::Forward,
                 true,
                 false,
+                true,
                 false
             )
             .region,
