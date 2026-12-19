@@ -115,6 +115,11 @@ const DEFAULT_BAM_SORT_RAM: u64 = 512 << 20;
 /// costing one extra read/write of the data per `log64(runs)` level.
 const MAX_OPEN_RUNS: usize = 64;
 
+/// BGZF level of spill runs: stored (0). Runs are scratch read back once, so
+/// deflating them and inflating them again in the merge only costs CPU; the
+/// final output keeps `--outBAMcompression`. Temp disk use grows ~3x.
+const SPILL_COMPRESSION: i32 = 0;
+
 fn resolve_bam_sort_ram(params: &Parameters) -> u64 {
     if params.limit_bam_sort_ram > 0 {
         params.limit_bam_sort_ram
@@ -277,7 +282,7 @@ impl CoordinateSorter {
         // runs carry only record blocks and never re-parse reference names.
         let mut writer = make_bgzf_writer(
             BufWriter::new(temp.as_file().try_clone()?),
-            self.compression,
+            SPILL_COMPRESSION,
             self.threads,
         )?;
         for entry in &self.keys {
@@ -361,7 +366,7 @@ impl CoordinateSorter {
                 let temp = self.new_run()?;
                 let mut writer = bam::io::Writer::from(make_bgzf_writer(
                     BufWriter::new(temp.as_file().try_clone()?),
-                    self.compression,
+                    SPILL_COMPRESSION,
                     self.threads,
                 )?);
                 self.merge(&group, false, &mut writer, None)?;
