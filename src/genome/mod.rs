@@ -54,6 +54,28 @@ impl GenomeSeq {
     /// out-of-range positions are ignored and nothing is dereferenced.
     #[inline]
     pub fn prefetch(&self, i: usize) {
+        if let Some(a) = self.byte_ptr(i) {
+            crate::cpu::prefetch_read(a);
+        }
+    }
+
+    /// Prefetch the bytes behind `base(i)..base(i + 16)`: the first 16-byte
+    /// chunk a SIMD compare loads. The second line is asked for only when the
+    /// span crosses one (64-byte lines assumed; a wrong guess costs only a hint).
+    #[inline]
+    pub fn prefetch_chunk(&self, i: usize) {
+        let Some(a) = self.byte_ptr(i) else { return };
+        crate::cpu::prefetch_read(a);
+        if let Some(b) = self.byte_ptr(i + 15)
+            && (a as usize) >> 6 != (b as usize) >> 6
+        {
+            crate::cpu::prefetch_read(b);
+        }
+    }
+
+    /// Address of the byte behind [`base`](Self::base)`(i)`, if in range.
+    #[inline]
+    fn byte_ptr(&self, i: usize) -> Option<*const u8> {
         let (buf, j): (&[u8], usize) = match self {
             GenomeSeq::Owned(v) => (v, i),
             GenomeSeq::Mapped { fwd, n_genome } => {
@@ -68,10 +90,8 @@ impl GenomeSeq {
                 )
             }
         };
-        if j < buf.len() {
-            // SAFETY: j is in bounds; prefetch never dereferences.
-            crate::cpu::prefetch_read(unsafe { buf.as_ptr().add(j) });
-        }
+        // SAFETY: j is in bounds.
+        (j < buf.len()).then(|| unsafe { buf.as_ptr().add(j) })
     }
 
     /// A resolved, `Copy` view of this sequence for hot per-base loops.
