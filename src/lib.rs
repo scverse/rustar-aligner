@@ -2589,12 +2589,12 @@ fn align_reads_single_end<W: AlignmentWriter + ?Sized>(
                     let read_no = stage2.map_or(base + read_idx as u64, |s| s.read_idx[read_idx]);
                     let out_read_name = output_read_name(params, read_no, &read.name);
                     #[allow(clippy::needless_borrow)]
-                    let index = Arc::clone(&index);
+                    let index = &index;
                     #[allow(clippy::needless_borrow)]
-                    let stats = Arc::clone(&stats);
+                    let stats = &stats;
                     #[allow(clippy::needless_borrow)]
-                    let sj_stats = Arc::clone(&sj_stats);
-                    let quant = quant.as_ref().map(Arc::clone);
+                    let sj_stats = &sj_stats;
+                    let quant = quant.as_ref();
 
                     // Apply clipping: fixed Nbases + 3' adapter (clip_mate), or
                     // CellRanger4's TSO and poly-A (clip_mate_cr4), then trim.
@@ -2607,7 +2607,7 @@ fn align_reads_single_end<W: AlignmentWriter + ?Sized>(
 
                     let mut buffer = BufferedSamRecords::new(params.out_sam_attributes);
                     let mut chimeric_alns = Vec::new();
-                    let tr_local = tr.as_ref().map(Arc::clone);
+                    let tr_local = tr.as_ref();
 
                     // Record read bases for Log.final.out
                     if stage2.is_none() {
@@ -2618,7 +2618,7 @@ fn align_reads_single_end<W: AlignmentWriter + ?Sized>(
                     if clipped_seq.is_empty() {
                         stats.record_alignment(0, max_multimaps);
                         stats.record_unmapped_reason(crate::stats::UnmappedReason::Other);
-                        if let Some(ref q) = quant {
+                        if let Some(q) = quant {
                             q.count_se_read(&[], 0);
                         }
                         if rules.output_unmapped {
@@ -2665,9 +2665,9 @@ fn align_reads_single_end<W: AlignmentWriter + ?Sized>(
                         match stage2 {
                             Some(s) => crate::align::stitch::with_bysj_novel_filter(
                                 Arc::clone(&s.novel),
-                                || align_read(&clipped_seq, &read.name, &index, params),
+                                || align_read(&clipped_seq, &read.name, index, params),
                             ),
-                            None => align_read(&clipped_seq, &read.name, &index, params),
+                            None => align_read(&clipped_seq, &read.name, index, params),
                         }?;
 
                     // Collect chimeric alignments if enabled
@@ -2724,10 +2724,10 @@ fn align_reads_single_end<W: AlignmentWriter + ?Sized>(
                     // unannotated junction is held (STAR `outFilterBySJout`).
                     let is_unique = transcripts.len() == 1;
                     if by_sjout && stage2.is_none() {
-                        record_read_junctions(&transcripts, &index, &sj_stats1, is_unique);
+                        record_read_junctions(&transcripts, index, &sj_stats1, is_unique);
                         if transcripts
                             .iter()
-                            .any(|t| has_unannotated_junction(t, &index))
+                            .any(|t| has_unannotated_junction(t, index))
                         {
                             return Ok(AlignmentBatchResults {
                                 sam_records: buffer,
@@ -2744,7 +2744,7 @@ fn align_reads_single_end<W: AlignmentWriter + ?Sized>(
 
                     // Record stats (atomic, lock-free)
                     record_single_stats(
-                        &stats,
+                        stats,
                         &transcripts,
                         n_for_mapq,
                         unmapped_reason,
@@ -2752,12 +2752,12 @@ fn align_reads_single_end<W: AlignmentWriter + ?Sized>(
                     );
 
                     // Gene-level quantification (lock-free atomic counts)
-                    if let Some(ref q) = quant {
+                    if let Some(q) = quant {
                         q.count_se_read(&transcripts, n_for_mapq);
                     }
 
                     // Record junction statistics (per-read dedup, fix A)
-                    record_read_junctions(&transcripts, &index, &sj_stats, is_unique);
+                    record_read_junctions(&transcripts, index, sj_stats, is_unique);
 
                     // --outWigType bedGraph: this read's coverage contribution is
                     // its reported alignments (same set written to SAM: mapped and
@@ -2811,7 +2811,7 @@ fn align_reads_single_end<W: AlignmentWriter + ?Sized>(
                                     &transcripts,
                                     &clipped_seq,
                                     &read.name,
-                                    &index,
+                                    index,
                                     ctx,
                                     params.out_sam_attributes,
                                 )?;
@@ -2832,7 +2832,7 @@ fn align_reads_single_end<W: AlignmentWriter + ?Sized>(
                     )?;
 
                     // Transcriptome SAM projection for --quantMode TranscriptomeSAM.
-                    let transcriptome_records: TrRecords = if let Some(ref tidx) = tr_local {
+                    let transcriptome_records: TrRecords = if let Some(tidx) = tr_local {
                         build_transcriptome_records_se(
                             &transcripts,
                             &out_read_name,
@@ -3121,10 +3121,9 @@ fn align_reads_solo<W: AlignmentWriter + ?Sized>(
                                         ),
                                     )| {
                                         let read_idx = base_idx + j;
-                                        let index = Arc::clone(index);
-                                        let stats = Arc::clone(&stats);
-                                        let sj_stats = Arc::clone(&sj_stats);
-                                        let solo = Arc::clone(&solo);
+                                        let stats = &stats;
+                                        let sj_stats = &sj_stats;
+                                        let solo = &solo;
 
                                         let read = &sread.cdna;
                                         // --outSAMreadID Number: numeric output QNAME (1-based input order).
@@ -3162,13 +3161,13 @@ fn align_reads_solo<W: AlignmentWriter + ?Sized>(
                                         ) = align_read_seeded(
                                             &clipped_seq,
                                             &read.name,
-                                            &index,
+                                            index,
                                             params,
                                             seeds?,
                                         )?;
 
                                         record_single_stats(
-                                            &stats,
+                                            stats,
                                             &transcripts,
                                             n_for_mapq,
                                             unmapped_reason,
@@ -3178,8 +3177,8 @@ fn align_reads_solo<W: AlignmentWriter + ?Sized>(
                                         let is_unique = transcripts.len() == 1;
                                         record_read_junctions(
                                             &transcripts,
-                                            &index,
-                                            &sj_stats,
+                                            index,
+                                            sj_stats,
                                             is_unique,
                                         );
 
@@ -3189,7 +3188,7 @@ fn align_reads_solo<W: AlignmentWriter + ?Sized>(
                                             && is_unique
                                             && transcripts[0].n_junction > 0
                                         {
-                                            extract_junction_keys(&transcripts[0], &index)
+                                            extract_junction_keys(&transcripts[0], index)
                                                 .into_iter()
                                                 .map(|k| (k.intron_start, k.intron_end))
                                                 .collect()
@@ -3201,7 +3200,7 @@ fn align_reads_solo<W: AlignmentWriter + ?Sized>(
                                         // assignment).
                                         let (mut outcome, cb_corrected) = if solo_rules.tag_out_only
                                         {
-                                            solo_tag_out(&solo, &sread.barcode)
+                                            solo_tag_out(solo, &sread.barcode)
                                         } else {
                                             (
                                                 solo.process_read(
@@ -3405,10 +3404,9 @@ fn align_reads_solo_pe<W: AlignmentWriter + ?Sized>(
                         .with_min_len(par_min_len(batch.len()))
                         .enumerate()
                         .map(|(pair_idx, pread)| {
-                            let index = Arc::clone(index);
-                            let stats = Arc::clone(&stats);
-                            let sj_stats = Arc::clone(&sj_stats);
-                            let solo = Arc::clone(&solo);
+                            let stats = &stats;
+                            let sj_stats = &sj_stats;
+                            let solo = &solo;
                             // --outSAMreadID Number: numeric output QNAME (1-based input order).
                             let out_read_name =
                                 output_read_name(params, base + pair_idx as u64, &pread.mate1.name);
@@ -3434,13 +3432,13 @@ fn align_reads_solo_pe<W: AlignmentWriter + ?Sized>(
                                     &m1_seq,
                                     &m2_seq,
                                     &pread.mate1.name,
-                                    &index,
+                                    index,
                                     params,
                                 )?;
 
                             let pair = PairOutcome::new(&results);
                             record_pair_stats(
-                                &stats,
+                                stats,
                                 &results,
                                 n_for_mapq,
                                 unmapped_reason,
@@ -3451,8 +3449,8 @@ fn align_reads_solo_pe<W: AlignmentWriter + ?Sized>(
                             // both mates / several loci counts once.
                             record_read_junctions(
                                 pair_result_transcripts(&results),
-                                &index,
-                                &sj_stats,
+                                index,
+                                sj_stats,
                                 pair.is_unique,
                             );
 
@@ -3465,7 +3463,7 @@ fn align_reads_solo_pe<W: AlignmentWriter + ?Sized>(
                                     for tr in [&aln.mate1_transcript, &aln.mate2_transcript] {
                                         if tr.n_junction > 0 {
                                             js.extend(
-                                                extract_junction_keys(tr, &index)
+                                                extract_junction_keys(tr, index)
                                                     .into_iter()
                                                     .map(|k| (k.intron_start, k.intron_end)),
                                             );
@@ -3480,7 +3478,7 @@ fn align_reads_solo_pe<W: AlignmentWriter + ?Sized>(
                             // for a both-mapped pair; the mapped mate for a single-mate
                             // alignment.
                             let (mut outcome, cb_corrected) = if solo_rules.tag_out_only {
-                                solo_tag_out(&solo, &pread.barcode)
+                                solo_tag_out(solo, &pread.barcode)
                             } else if !results.is_empty() {
                                 (
                                     solo.process_read_pe(
@@ -3726,12 +3724,12 @@ fn align_reads_paired_end<W: AlignmentWriter + ?Sized>(
                 .map(|(pair_idx, paired_read)| {
                     let read_no = stage2.map_or(base + pair_idx as u64, |s| s.read_idx[pair_idx]);
                     #[allow(clippy::needless_borrow)]
-                    let index = Arc::clone(&index);
+                    let index = &index;
                     #[allow(clippy::needless_borrow)]
-                    let stats = Arc::clone(&stats);
+                    let stats = &stats;
                     #[allow(clippy::needless_borrow)]
-                    let sj_stats = Arc::clone(&sj_stats);
-                    let quant = quant.as_ref().map(Arc::clone);
+                    let sj_stats = &sj_stats;
+                    let quant = quant.as_ref();
 
                     // --outSAMreadID Number: numeric output QNAME (1-based input order,
                     // deterministic via `base`). Applies to the SAM/transcriptome QNAME
@@ -3775,7 +3773,7 @@ fn align_reads_paired_end<W: AlignmentWriter + ?Sized>(
                     );
 
                     let mut buffer = BufferedSamRecords::new(params.out_sam_attributes);
-                    let tr_local = tr.as_ref().map(Arc::clone);
+                    let tr_local = tr.as_ref();
 
                     // Record read bases for Log.final.out (both mates)
                     if stage2.is_none() {
@@ -3786,7 +3784,7 @@ fn align_reads_paired_end<W: AlignmentWriter + ?Sized>(
                     if m1_seq.is_empty() || m2_seq.is_empty() {
                         stats.record_alignment(0, max_multimaps);
                         stats.record_unmapped_reason(crate::stats::UnmappedReason::Other);
-                        if let Some(ref q) = quant {
+                        if let Some(q) = quant {
                             q.count_pe_read(&[], 0);
                         }
                         if rules.output_unmapped {
@@ -3844,13 +3842,13 @@ fn align_reads_paired_end<W: AlignmentWriter + ?Sized>(
                                     &m1_seq,
                                     &m2_seq,
                                     &paired_read.name,
-                                    &index,
+                                    index,
                                     params,
                                 )
                             },
                         ),
                         None => {
-                            align_paired_read(&m1_seq, &m2_seq, &paired_read.name, &index, params)
+                            align_paired_read(&m1_seq, &m2_seq, &paired_read.name, index, params)
                         }
                     }?;
                     // The chimeric alignments of a held read were output in the
@@ -3909,13 +3907,13 @@ fn align_reads_paired_end<W: AlignmentWriter + ?Sized>(
                     if by_sjout && stage2.is_none() {
                         record_read_junctions(
                             pair_result_transcripts(&results),
-                            &index,
+                            index,
                             &sj_stats1,
                             pair.is_unique,
                         );
                         if pair_result_transcripts(&results)
                             .into_iter()
-                            .any(|t| has_unannotated_junction(t, &index))
+                            .any(|t| has_unannotated_junction(t, index))
                         {
                             return Ok(AlignmentBatchResults {
                                 sam_records: buffer,
@@ -3930,7 +3928,7 @@ fn align_reads_paired_end<W: AlignmentWriter + ?Sized>(
                         }
                     }
 
-                    record_pair_stats(&stats, &results, n_for_mapq, unmapped_reason, max_multimaps);
+                    record_pair_stats(stats, &results, n_for_mapq, unmapped_reason, max_multimaps);
 
                     // Chimeric stats
                     if params.chim_segment_min > 0 && !pe_chimeric.is_empty() {
@@ -3938,7 +3936,7 @@ fn align_reads_paired_end<W: AlignmentWriter + ?Sized>(
                     }
 
                     // Gene-level quantification (lock-free atomic counts)
-                    if let Some(ref q) = quant {
+                    if let Some(q) = quant {
                         q.count_pe_read(&pair.both_mapped, results.len());
                     }
 
@@ -3946,7 +3944,7 @@ fn align_reads_paired_end<W: AlignmentWriter + ?Sized>(
                     // Per-read junction dedup (fix A): a junction crossed by
                     // both mates / several loci counts once.
                     let read_trs = pair_result_transcripts(&results);
-                    record_read_junctions(read_trs, &index, &sj_stats, pair.is_unique);
+                    record_read_junctions(read_trs, index, sj_stats, pair.is_unique);
 
                     // --outWigType bedGraph: both-mapped pairs' reported alignments,
                     // both mates per pair (mate1 sense, mate2 flipped). signal_n_tr is
@@ -4012,7 +4010,7 @@ fn align_reads_paired_end<W: AlignmentWriter + ?Sized>(
                                             &m1_seq,
                                             &m2_seq,
                                             &paired_read.name,
-                                            &index,
+                                            index,
                                             ctx,
                                             params.out_sam_attributes,
                                         )?;
@@ -4034,7 +4032,7 @@ fn align_reads_paired_end<W: AlignmentWriter + ?Sized>(
                     )?;
 
                     // Transcriptome SAM projection (both-mapped pairs only)
-                    let transcriptome_records: TrRecords = if let Some(ref tidx) = tr_local {
+                    let transcriptome_records: TrRecords = if let Some(tidx) = tr_local {
                         build_transcriptome_records_pe(
                             pair.both_mapped.iter().copied(),
                             &out_read_name,
