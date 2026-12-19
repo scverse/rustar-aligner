@@ -926,6 +926,16 @@ pub fn cluster_seeds(
                 continue;
             }
 
+            // Fast reject: most real-genome loci land in no live window, so
+            // skip the hit expansion for them (Gsj hits still go through it).
+            let raw_fwd = index.sa_pos_to_forward(sa_pos, strand, full_length);
+            if raw_fwd < n_genome_real
+                && !matches!(win_bin.get(strand, raw_fwd >> win_bin_nbits),
+                             Some(idx) if windows[idx].alive)
+            {
+                continue;
+            }
+
             for (forward_pos, read_off, sub_length, sub_sa_pos, sj_a) in
                 expand_hit(sa_pos, strand, full_length)
                     .into_iter()
