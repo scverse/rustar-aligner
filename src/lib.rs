@@ -1457,6 +1457,17 @@ type BatchOut<T> = Vec<Result<T, error::Error>>;
 /// a batch's slow-tail read while bounding in-flight memory to a few batches.
 const PIPELINE_DEPTH: usize = 2;
 
+/// Fewest reads/pairs per rayon job when aligning a batch of `n`.
+///
+/// Splitting a batch down to single reads makes every split wake an idle worker
+/// that finds little to do and spins in rayon's yield loop before sleeping, CPU
+/// burnt for nothing. Jobs of up to 64 reads cut that churn; the `2n / threads`
+/// bound keeps at least about `threads / 2` jobs per batch (three batches are in
+/// flight) so a larger pool still has work for every thread.
+fn par_min_len(n: usize) -> usize {
+    (2 * n / rayon::current_num_threads()).clamp(1, 64)
+}
+
 /// Drive an ordered, bounded cross-batch alignment pipeline (shared by the SE,
 /// PE, and solo read loops).
 ///
@@ -2565,6 +2576,7 @@ fn align_reads_single_end<W: AlignmentWriter + ?Sized>(
             };
             let mut out: BatchOut<AlignmentBatchResults> = batch
                 .par_iter()
+                .with_min_len(par_min_len(batch.len()))
                 .enumerate()
                 .map(|(read_idx, read)| {
                     // --outSAMreadID Number: replace the output QNAME with the
@@ -3033,6 +3045,7 @@ fn align_reads_solo<W: AlignmentWriter + ?Sized>(
                     };
                     let mut out: BatchOut<SoloReadProduct> = batch
                         .par_iter()
+                        .with_min_len(par_min_len(batch.len()))
                         .enumerate()
                         .map(|(read_idx, sread)| {
                             let index = Arc::clone(index);
@@ -3306,6 +3319,7 @@ fn align_reads_solo_pe<W: AlignmentWriter + ?Sized>(
                     let index = &index;
                     let mut out: BatchOut<SoloReadProduct> = batch
                         .par_iter()
+                        .with_min_len(par_min_len(batch.len()))
                         .enumerate()
                         .map(|(pair_idx, pread)| {
                             let index = Arc::clone(index);
@@ -3624,6 +3638,7 @@ fn align_reads_paired_end<W: AlignmentWriter + ?Sized>(
             let clip_params_m2 = crate::clip::clip_params_from(params, 1);
             let mut out: BatchOut<AlignmentBatchResults> = batch
                 .par_iter()
+                .with_min_len(par_min_len(batch.len()))
                 .enumerate()
                 .map(|(pair_idx, paired_read)| {
                     let read_no = stage2.map_or(base + pair_idx as u64, |s| s.read_idx[pair_idx]);
