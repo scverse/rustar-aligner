@@ -752,6 +752,52 @@ pub fn align_paired_read(
     index: &GenomeIndex,
     params: &Parameters,
 ) -> Result<PairedAlignResult, Error> {
+    align_paired_read_seeded(mate1_seq, mate2_seq, read_name, index, params, None)
+}
+
+/// STAR's combined read `mate1 + PE_SPACER_BASE + RC(mate2)`.
+pub fn combined_pe_read(mate1_seq: &[u8], mate2_seq: &[u8]) -> Vec<u8> {
+    let mut combined_read = Vec::with_capacity(mate1_seq.len() + 1 + mate2_seq.len());
+    combined_read.extend_from_slice(mate1_seq);
+    combined_read.push(PE_SPACER_BASE);
+    combined_read.extend(
+        mate2_seq
+            .iter()
+            .rev()
+            .map(|&b| if b < 4 { 3 - b } else { b }),
+    );
+    combined_read
+}
+
+/// The two `Seed::find_seeds_frags` fragments of a pair's combined read
+/// (`combined_pe_read`), in the order [`align_paired_read_seeded`] takes their seeds.
+pub fn pe_seed_frags<'a>(
+    combined_read: &'a [u8],
+    len1: usize,
+    debug_name: &'a str,
+) -> [(&'a [u8], usize, &'a str, usize); 2] {
+    let combined_len = combined_read.len();
+    [
+        (&combined_read[..len1], 0, debug_name, combined_len),
+        (
+            &combined_read[len1 + 1..],
+            len1 + 1,
+            debug_name,
+            combined_len,
+        ),
+    ]
+}
+
+/// [`align_paired_read`] on the two mates' seeds already found (by a batched
+/// `Seed::find_seeds_frags` over [`pe_seed_frags`] of several pairs).
+pub fn align_paired_read_seeded(
+    mate1_seq: &[u8],
+    mate2_seq: &[u8],
+    read_name: &str,
+    index: &GenomeIndex,
+    params: &Parameters,
+    seeds: Option<[Result<Vec<Seed>, Error>; 2]>,
+) -> Result<PairedAlignResult, Error> {
     let len1 = mate1_seq.len();
     let len2 = mate2_seq.len();
 
@@ -767,15 +813,7 @@ pub fn align_paired_read(
 
     // Build combined read: [mate1_seq | PE_SPACER_BASE | RC(mate2_seq)]
     // STAR ReadAlign_oneRead.cpp: Read1[0][readLength[0]] = MARK_FRAG_SPACER_BASE
-    let rc_mate2: Vec<u8> = mate2_seq
-        .iter()
-        .rev()
-        .map(|&b| if b < 4 { 3 - b } else { b })
-        .collect();
-    let mut combined_read = Vec::with_capacity(len1 + 1 + len2);
-    combined_read.extend_from_slice(mate1_seq);
-    combined_read.push(PE_SPACER_BASE);
-    combined_read.extend_from_slice(&rc_mate2);
+    let combined_read = combined_pe_read(mate1_seq, mate2_seq);
     let combined_len = combined_read.len();
 
     // STAR-faithful per-fragment seeding: seed each mate fragment separately, then
@@ -786,23 +824,20 @@ pub fn align_paired_read(
     // computed from the whole combined read (`Lread`, ReadAlign_mapOneRead.cpp:41-42):
     // min(50, 1.0 × (Lread − 1)). With the mate's own length instead, a mate of 50
     // bases or fewer got an extra start that STAR never makes.
-    let mut mates = Seed::find_seeds_frags(
-        &[
-            (&combined_read[..len1], 0, debug_name, combined_len),
-            (
-                &combined_read[len1 + 1..],
-                len1 + 1,
-                if debug_pe { debug_name } else { "" },
-                combined_len,
-            ),
-        ],
-        index,
-        params.seed_map_min,
-        params,
-    )
-    .into_iter();
-    let mut combined_seeds = mates.next().unwrap()?;
-    let mut m2_seeds = mates.next().unwrap()?;
+    let [m1, m2] = if let Some(seeds) = seeds {
+        seeds
+    } else {
+        let mut mates = Seed::find_seeds_frags(
+            &pe_seed_frags(&combined_read, len1, debug_name),
+            index,
+            params.seed_map_min,
+            params,
+        )
+        .into_iter();
+        [mates.next().unwrap(), mates.next().unwrap()]
+    };
+    let mut combined_seeds = m1?;
+    let mut m2_seeds = m2?;
     for s in &mut m2_seeds {
         s.read_pos += len1 + 1;
     }
