@@ -55,14 +55,75 @@ pub struct GeneAnnotation {
     /// aligned block lies wholly within an exon (mature/ambiguous) or extends
     /// into an intron (nascent/unspliced).
     pub gene_exons: Vec<Vec<(u64, u64)>>,
-    /// Max-end segment tree per chromosome, parallel to `chr_exons`, enabling an
-    /// O(log n + k) overlap query instead of the old O(n) linear scan (the #1
-    /// solo hotspot: gene assignment runs per read, twice for `GeneFull`). Each
-    /// entry is a flat binary max-tree over the sorted exon list's end
-    /// coordinates; see [`GeneAnnotation::build_maxend_seg`].
-    chr_exons_seg: Vec<Vec<u64>>,
-    /// Max-end segment tree per chromosome, parallel to `chr_gene_body`.
-    chr_gene_body_seg: Vec<Vec<u64>>,
+    /// Bin table per chromosome, parallel to `chr_exons`: the overlap query
+    /// reads the one or two bins an aligned block touches instead of
+    /// searching the whole list (gene assignment runs per read).
+    chr_exons_bins: Vec<BinTable>,
+    /// Bin table per chromosome, parallel to `chr_gene_body`.
+    chr_gene_body_bins: Vec<BinTable>,
+}
+
+/// Bin width (log2 bp) of the exon tables: GRCh38 exons give ~5 entries per
+/// bin at a read's position at 1 kb, ~9 at 4 kb.
+const EXON_BIN_SHIFT: u32 = 10;
+/// Bin width (log2 bp) of the gene-body tables: GRCh38 gene bodies give ~1.4
+/// entries per bin at a read's position at 4 kb.
+const BODY_BIN_SHIFT: u32 = 12;
+
+/// Intervals of one chromosome grouped by `2^shift`-bp bin (CSR layout): an
+/// interval is listed in every bin holding a position `p` with
+/// `start <= p < end`, so a block `[rs, re)` finds every interval it overlaps
+/// in the bins of `rs ..= re - 1`.
+#[derive(Default)]
+struct BinTable {
+    shift: u32,
+    /// Bin number (`pos >> shift`) of `offs[0]`.
+    base: u64,
+    /// `items[offs[b]..offs[b + 1]]` are the intervals in bin `base + b`.
+    offs: Vec<u32>,
+    items: Vec<(u64, u64, usize)>,
+}
+
+impl BinTable {
+    fn build(iv: &[(u64, u64, usize)], shift: u32) -> Self {
+        // Bins an interval is listed in. An inverted interval (end <= start)
+        // still matches a block covering [end - 1, start] under the query's
+        // `start < re && end > rs` test, so it is listed in start's bin; one
+        // with end == 0 never matches.
+        let span =
+            |&(s, e, _): &(u64, u64, usize)| (e > 0).then(|| (s >> shift, s.max(e - 1) >> shift));
+        let Some(base) = iv.iter().filter_map(span).map(|(lo, _)| lo).min() else {
+            return Self::default();
+        };
+        let last = iv.iter().filter_map(span).map(|(_, hi)| hi).max().unwrap();
+        let n_bins = (last - base + 1) as usize;
+        let mut offs = vec![0u32; n_bins + 1];
+        for (lo, hi) in iv.iter().filter_map(span) {
+            for b in lo..=hi {
+                offs[(b - base) as usize + 1] += 1;
+            }
+        }
+        for b in 0..n_bins {
+            offs[b + 1] += offs[b];
+        }
+        let mut fill: Vec<u32> = offs[..n_bins].to_vec();
+        let mut items = vec![(0u64, 0u64, 0usize); offs[n_bins] as usize];
+        for x in iv {
+            if let Some((lo, hi)) = span(x) {
+                for b in lo..=hi {
+                    let slot = &mut fill[(b - base) as usize];
+                    items[*slot as usize] = *x;
+                    *slot += 1;
+                }
+            }
+        }
+        BinTable {
+            shift,
+            base,
+            offs,
+            items,
+        }
+    }
 }
 
 impl GeneAnnotation {
@@ -232,15 +293,14 @@ impl GeneAnnotation {
             *ex = merged;
         }
 
-        // Max-end segment trees over the now-sorted interval lists (built once
-        // at index time) drive the fast overlap query.
-        let chr_exons_seg = chr_exons
+        // Bin tables over the interval lists drive the overlap query.
+        let chr_exons_bins = chr_exons
             .iter()
-            .map(|iv| Self::build_maxend_seg(iv))
+            .map(|iv| BinTable::build(iv, EXON_BIN_SHIFT))
             .collect();
-        let chr_gene_body_seg = chr_gene_body
+        let chr_gene_body_bins = chr_gene_body
             .iter()
-            .map(|iv| Self::build_maxend_seg(iv))
+            .map(|iv| BinTable::build(iv, BODY_BIN_SHIFT))
             .collect();
 
         GeneAnnotation {
@@ -250,31 +310,9 @@ impl GeneAnnotation {
             chr_exons,
             chr_gene_body,
             gene_exons,
-            chr_exons_seg,
-            chr_gene_body_seg,
+            chr_exons_bins,
+            chr_gene_body_bins,
         }
-    }
-
-    /// Build a flat binary max-tree over the end coordinates of a sorted-by-start
-    /// interval list. `seg[1]` is the root; children of `k` are `2k`/`2k+1`; the
-    /// `i`-th leaf (`seg[sz + i]`) holds `iv[i].end`, with `sz` the next power of
-    /// two ≥ `iv.len()` and padding leaves set to 0. `seg.len() == 2 * sz`. Empty
-    /// list → empty tree. Enables pruning any subtree whose max end ≤ a query's
-    /// read start during the overlap traversal.
-    fn build_maxend_seg(iv: &[(u64, u64, usize)]) -> Vec<u64> {
-        let n = iv.len();
-        if n == 0 {
-            return Vec::new();
-        }
-        let sz = n.next_power_of_two();
-        let mut seg = vec![0u64; 2 * sz];
-        for (i, &(_, e, _)) in iv.iter().enumerate() {
-            seg[sz + i] = e;
-        }
-        for node in (1..sz).rev() {
-            seg[node] = seg[2 * node].max(seg[2 * node + 1]);
-        }
-        seg
     }
 
     /// Whether the aligned block `[start, end)` lies wholly within a single
@@ -317,82 +355,43 @@ impl GeneAnnotation {
     /// `overlapping_genes` into a caller-provided buffer (cleared + sorted/deduped
     /// here). Lets the per-read hot path reuse one scratch `Vec` across reads.
     pub fn overlapping_genes_into(&self, transcript: &Transcript, out: &mut Vec<usize>) {
-        Self::overlapping_in_into(&self.chr_exons, &self.chr_exons_seg, transcript, out);
+        Self::overlapping_in_into(&self.chr_exons_bins, transcript, out);
     }
 
     /// `overlapping_genes_full` into a caller-provided buffer.
     pub fn overlapping_genes_full_into(&self, transcript: &Transcript, out: &mut Vec<usize>) {
-        Self::overlapping_in_into(
-            &self.chr_gene_body,
-            &self.chr_gene_body_seg,
-            transcript,
-            out,
-        );
+        Self::overlapping_in_into(&self.chr_gene_body_bins, transcript, out);
     }
 
-    /// Shared overlap query over a sorted-by-start per-chromosome interval list,
-    /// writing sorted/deduped gene indices into `out` (which is cleared first).
-    ///
-    /// Intervals are sorted by start, so all candidates for an exon `[rs, re)`
-    /// live in `chr[..upper]` where `upper` is the first interval with
-    /// `start >= re` (a binary search). The old code then scanned all of
-    /// `chr[..upper]` — O(number of genes before the read) per exon, which for a
-    /// read late on a chromosome is nearly the whole chromosome. Here we instead
-    /// walk the max-end segment tree, pruning any subtree whose maximum end is
-    /// `<= rs` (nothing there can overlap) or that lies entirely at/after `upper`,
-    /// so only genuinely-overlapping leaves are visited: O(log n + k). Same set
-    /// of genes, same sort/dedup — output is identical to the linear scan.
-    fn overlapping_in_into(
-        chr_intervals: &[Vec<(u64, u64, usize)>],
-        chr_segs: &[Vec<u64>],
-        transcript: &Transcript,
-        out: &mut Vec<usize>,
-    ) {
+    /// Shared overlap query over a per-chromosome bin table, writing
+    /// sorted/deduped gene indices into `out` (which is cleared first): every
+    /// interval with `start < re && end > rs` for some block `[rs, re)` of
+    /// `transcript`. An interval met in two bins or by two blocks is pushed
+    /// twice; the dedup removes it.
+    fn overlapping_in_into(chr_bins: &[BinTable], transcript: &Transcript, out: &mut Vec<usize>) {
         out.clear();
-        if transcript.chr_idx >= chr_intervals.len() {
+        let Some(t) = chr_bins.get(transcript.chr_idx) else {
             return;
-        }
-        let chr = &chr_intervals[transcript.chr_idx];
-        if chr.is_empty() {
+        };
+        let Some(n_bins) = t.offs.len().checked_sub(1) else {
             return;
-        }
-        let seg = &chr_segs[transcript.chr_idx];
-        let sz = seg.len() / 2; // number of leaves (power of two)
-
+        };
+        let last = t.base + n_bins as u64 - 1;
         for exon in &transcript.exons {
             let rs = exon.genome_start;
             let re = exon.genome_end;
             if re <= rs {
                 continue;
             }
-            let upper = chr.partition_point(|&(gs, _, _)| gs < re);
-            if upper == 0 {
-                continue;
-            }
-            // Explicit-stack DFS over the segment tree. Depth is bounded by the
-            // tree height (log2 sz), so a fixed 64-slot stack never overflows for
-            // any realistic chromosome (sz up to 2^31).
-            let mut stack: [(usize, usize, usize); 64] = [(0, 0, 0); 64];
-            let mut sp = 0usize;
-            stack[sp] = (1, 0, sz);
-            sp += 1;
-            while sp > 0 {
-                sp -= 1;
-                let (node, nlo, nhi) = stack[sp];
-                // Prune: entirely at/after `upper` (start >= re), or no end > rs.
-                if nlo >= upper || seg[node] <= rs {
-                    continue;
+            let lo = (rs >> t.shift).max(t.base);
+            let hi = ((re - 1) >> t.shift).min(last);
+            for b in lo..=hi {
+                let b = (b - t.base) as usize;
+                for &(gs, ge, g) in &t.items[t.offs[b] as usize..t.offs[b + 1] as usize] {
+                    if gs < re && ge > rs {
+                        out.push(g);
+                    }
                 }
-                if nhi - nlo == 1 {
-                    // Leaf: nlo < upper (start < re) and its end > rs → overlap.
-                    out.push(chr[nlo].2);
-                    continue;
-                }
-                let mid = usize::midpoint(nlo, nhi);
-                stack[sp] = (2 * node, nlo, mid);
-                sp += 1;
-                stack[sp] = (2 * node + 1, mid, nhi);
-                sp += 1;
             }
         }
 
