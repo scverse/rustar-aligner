@@ -13,6 +13,7 @@
 
 use crate::error::Error;
 use crate::io::fastq::{decode_base, encode_base};
+use crate::stats::ShardedU64;
 use flate2::read::MultiGzDecoder;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
@@ -601,9 +602,9 @@ fn open_maybe_gzip(path: &Path) -> Result<Box<dyn BufRead>, Error> {
 /// `Summary.csv`'s "Q30 Bases in CB+UMI".
 #[derive(Debug, Default)]
 pub struct BarcodeStats {
-    counts: [AtomicU64; BarcodeStats::NAMES.len()],
-    q30_bases: AtomicU64,
-    bases: AtomicU64,
+    counts: [ShardedU64; BarcodeStats::NAMES.len()],
+    q30_bases: ShardedU64,
+    bases: ShardedU64,
 }
 
 impl BarcodeStats {

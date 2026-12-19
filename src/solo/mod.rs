@@ -32,9 +32,10 @@ use crate::error::Error;
 use crate::io::fastq::{EncodedRead, FastqReader, decode_base};
 use crate::params::{Parameters, SoloType};
 use crate::quant::GeneAnnotation;
+use crate::stats::ShardedU64;
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 
 /// Cell-barcode + UMI read geometry. `Simple` is a single fixed-position CB +
 /// UMI (`CB_UMI_Simple`); `Complex` assembles the CB from several fixed-position
@@ -1318,7 +1319,7 @@ pub struct SoloContext {
     pub velocyto_stats: FeatureStats,
     /// `(Q30 bases, bases)` of the cDNA reads' clipped sequence, for
     /// "Q30 Bases in RNA read" (`ReadAlign_oneRead.cpp:27-33`).
-    pub rna_q30: [AtomicU64; 2],
+    pub rna_q30: [ShardedU64; 2],
     /// Quantified features (`Gene`, `GeneFull`, …), each with its own recorder
     /// and `Solo.out/<feature>/raw/` output. Parallel to `recorders`.
     pub features: Vec<SoloFeature>,
@@ -1386,7 +1387,7 @@ impl Default for ReadInfo {
 /// written to `Solo.out/<feature>/Features.stats` and behind `Summary.csv`.
 #[derive(Debug, Default)]
 pub struct FeatureStats {
-    counts: [AtomicU64; FeatureStats::NAMES.len()],
+    counts: [ShardedU64; FeatureStats::NAMES.len()],
 }
 
 impl FeatureStats {
@@ -1434,10 +1435,10 @@ impl FeatureStats {
 /// reads, mirroring CellRanger's "confidently mapped to ... regions").
 #[derive(Default)]
 pub struct RegionStats {
-    pub exonic: AtomicU64,
-    pub intronic: AtomicU64,
-    pub intergenic: AtomicU64,
-    pub antisense: AtomicU64,
+    pub exonic: ShardedU64,
+    pub intronic: ShardedU64,
+    pub intergenic: ShardedU64,
+    pub antisense: ShardedU64,
 }
 
 /// What happened to one solo read — one `(record, multi)` per quantified
@@ -1682,7 +1683,7 @@ impl SoloContext {
             feature_stats: features.iter().map(|_| FeatureStats::default()).collect(),
             sj_stats: FeatureStats::default(),
             velocyto_stats: FeatureStats::default(),
-            rna_q30: [AtomicU64::new(0), AtomicU64::new(0)],
+            rna_q30: Default::default(),
             features,
             recorders,
             region_stats: params.solo_cellranger_summary().then(RegionStats::default),
