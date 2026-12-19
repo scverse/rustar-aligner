@@ -902,7 +902,7 @@ struct JunctionScanKey {
 pub struct JunctionScanCache {
     map: rustc_hash::FxHashMap<JunctionScanKey, (i32, SpliceMotif, i32, u32, u32)>,
     /// Flank extensions of the same window, for `stitch::extend_alignment_cached`.
-    pub(crate) ext: rustc_hash::FxHashMap<ExtendKey, (u32, i32, u32)>,
+    pub(crate) ext: rustc_hash::FxHashMap<ExtendKey, (u32, i32, u32, bool)>,
     /// Whether `ext` is used for this window.
     pub(crate) memo_extensions: bool,
 }

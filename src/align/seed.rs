@@ -215,14 +215,9 @@ impl Seed {
                 });
                 // STAR storeAligns dedup: drop exact (rStart, Length) duplicates
                 // regardless of search direction (main #5 / #112 — direction-agnostic
-                // key). Integer-keyed via FxHash + pre-sized for speed (PR #90 perf:
-                // default SipHash + growth-rehash showed up in profiling).
-                let mut seen: rustc_hash::FxHashSet<(usize, usize)> =
-                    rustc_hash::FxHashSet::with_capacity_and_hasher(
-                        seeds.len(),
-                        rustc_hash::FxBuildHasher,
-                    );
-                seeds.retain(|s| seen.insert((s.read_pos, s.length)));
+                // key). The sort above makes equal keys adjacent, and dedup_by keeps
+                // the first of each run, the earliest-found seed.
+                seeds.dedup_by(|b, a| a.read_pos == b.read_pos && a.length == b.length);
                 check_seed_per_read(seeds.len(), params)?;
                 Ok(seeds)
             })
@@ -732,7 +727,7 @@ fn median_uint2(a: usize, b: usize) -> usize {
     a / 2 + b / 2 + usize::midpoint(a % 2, b % 2)
 }
 
-/// Compare read to genome at a specific SA position, starting from offset l_start.
+/// Compare read to genome at a decoded SA entry (`genome_pos`, `is_reverse`), starting from offset l_start.
 /// Returns (total_match_length, is_read_greater_at_mismatch).
 /// Ports STAR's compareSeqToGenome (SuffixArrayFuns.cpp).
 ///
@@ -742,12 +737,10 @@ fn compare_seq_to_genome(
     read_seq: &[u8],
     read_pos: usize,
     index: &GenomeIndex,
-    sa_idx: usize,
+    genome_pos: u64,
+    is_reverse: bool,
     l_start: usize,
 ) -> (usize, bool) {
-    let sa_entry = index.suffix_array.get(sa_idx);
-    let (genome_pos, is_reverse) = index.suffix_array.decode(sa_entry);
-
     let genome_start = if is_reverse {
         genome_pos as usize + index.genome.n_genome as usize
     } else {
@@ -833,14 +826,33 @@ async fn compare_async(
 ) -> (usize, bool) {
     let sa = &index.suffix_array;
     let (pos, is_reverse) = sa.decode(sa.get(sa_idx));
+    prefetch_probe(read_seq, read_pos, index, pos, is_reverse, l_start);
+    Yield(false).await;
+    compare_seq_to_genome(read_seq, read_pos, index, pos, is_reverse, l_start)
+}
+
+/// Prefetch the genome bytes [`compare_seq_to_genome`] reads first for this probe.
+#[inline]
+fn prefetch_probe(
+    read_seq: &[u8],
+    read_pos: usize,
+    index: &GenomeIndex,
+    pos: u64,
+    is_reverse: bool,
+    l_start: usize,
+) {
     let n = if is_reverse {
         index.genome.n_genome as usize
     } else {
         0
     };
-    index.genome.sequence.prefetch(pos as usize + n + l_start);
-    Yield(false).await;
-    compare_seq_to_genome(read_seq, read_pos, index, sa_idx, l_start)
+    let g = pos as usize + n + l_start;
+    if read_seq.len() - read_pos >= l_start + 16 {
+        // The forward compare loads a whole 16-byte chunk (simd_scan::find_stop).
+        index.genome.sequence.prefetch_chunk(g);
+    } else {
+        index.genome.sequence.prefetch(g);
+    }
 }
 
 /// Gives the turn to the next search once, then resumes.
@@ -922,8 +934,14 @@ async fn max_mappable_length(
     let mut i1 = sa_start;
     let mut i2 = sa_end - 1;
 
-    let (mut l1, _) = compare_async(read_seq, read_pos, index, i1, l_initial).await;
-    let (mut l2, _) = compare_async(read_seq, read_pos, index, i2, l_initial).await;
+    // Both range ends are independent compares: one wait covers both lines.
+    let (p1, r1) = sa.decode(sa.get(i1));
+    let (p2, r2) = sa.decode(sa.get(i2));
+    prefetch_probe(read_seq, read_pos, index, p1, r1, l_initial);
+    prefetch_probe(read_seq, read_pos, index, p2, r2, l_initial);
+    Yield(false).await;
+    let (mut l1, _) = compare_seq_to_genome(read_seq, read_pos, index, p1, r1, l_initial);
+    let (mut l2, _) = compare_seq_to_genome(read_seq, read_pos, index, p2, r2, l_initial);
 
     let mut l = l1.min(l2);
     let mut l3 = l;

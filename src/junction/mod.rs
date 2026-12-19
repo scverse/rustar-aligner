@@ -41,6 +41,21 @@ pub struct JunctionInfo {
 pub struct SpliceJunctionDb {
     /// Map: (chr_idx, intron_start, intron_end, strand) → annotated
     junctions: FxHashMap<JunctionKey, JunctionInfo>,
+    /// (stored_start, stored_end) → the prepared junction's stitch fields;
+    /// built only when those coordinates are unique and sorted (sjdbPrepare
+    /// guarantees it), so one probe answers "annotated, which strand, which
+    /// shift". `None`: stitch falls back to the strand probes + binary search.
+    by_coord: Option<FxHashMap<(u64, u64), StitchJunction>>,
+}
+
+/// What stitch needs of an annotated junction, keyed by its stored coordinates.
+#[derive(Clone, Copy, Debug)]
+pub struct StitchJunction {
+    pub chr_idx: u32,
+    pub strand: u8,
+    pub motif: u8,
+    pub shift_left: u8,
+    pub shift_right: u8,
 }
 
 impl SpliceJunctionDb {
@@ -48,6 +63,7 @@ impl SpliceJunctionDb {
     pub fn empty() -> Self {
         Self {
             junctions: FxHashMap::default(),
+            by_coord: None,
         }
     }
 
@@ -68,7 +84,10 @@ impl SpliceJunctionDb {
             };
             junctions.insert(key, JunctionInfo { annotated: true });
         }
-        Self { junctions }
+        Self {
+            junctions,
+            by_coord: None,
+        }
     }
 
     /// Build the database from prepared (`sjdbPrepare`d) junctions, keyed on
@@ -79,7 +98,34 @@ impl SpliceJunctionDb {
             .iter()
             .map(|j| (j.chr_idx, j.stored_start(), j.stored_end(), j.strand))
             .collect();
-        Self::from_raw_junctions(&raw)
+        let mut db = Self::from_raw_junctions(&raw);
+        let sorted_unique = prepared.windows(2).all(|w| {
+            (w[0].stored_start(), w[0].stored_end()) < (w[1].stored_start(), w[1].stored_end())
+        });
+        if sorted_unique && prepared.iter().all(|j| u32::try_from(j.chr_idx).is_ok()) {
+            let mut map =
+                FxHashMap::with_capacity_and_hasher(prepared.len(), rustc_hash::FxBuildHasher);
+            for j in prepared {
+                let v = StitchJunction {
+                    chr_idx: j.chr_idx as u32,
+                    strand: j.strand,
+                    motif: j.motif,
+                    shift_left: j.shift_left,
+                    shift_right: j.shift_right,
+                };
+                map.insert((j.stored_start(), j.stored_end()), v);
+            }
+            db.by_coord = Some(map);
+        }
+        db
+    }
+
+    /// The annotated junction stored at `(start, end)`, when the database was
+    /// built from sorted unique prepared junctions: `Some(None)` is a miss,
+    /// `None` means the caller must use the strand probes instead.
+    #[inline]
+    pub fn lookup_stored(&self, start: u64, end: u64) -> Option<Option<&StitchJunction>> {
+        self.by_coord.as_ref().map(|m| m.get(&(start, end)))
     }
 
     /// Check if a junction is annotated in the GTF.
