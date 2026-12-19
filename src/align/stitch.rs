@@ -1722,13 +1722,22 @@ fn stitch_align_in_place(
 
             // Annotated strand of a database hit (STAR `sjdbStrand`); the sjdb
             // entry found below takes precedence over the GTF-derived lookup.
-            let db_strand = junction_db.and_then(|db| {
-                let donor_fwd = (donor_sa as i64 + jr_shift as i64) as u64;
-                let acceptor_fwd = donor_fwd + del as u64 - 1;
-                [1u8, 2, 0]
-                    .into_iter()
-                    .find(|&s| db.is_annotated(cluster.chr_idx, donor_fwd, acceptor_fwd, s))
-            });
+            let donor_fwd = (donor_sa as i64 + jr_shift as i64) as u64;
+            let acceptor_fwd = donor_fwd + del as u64 - 1;
+            // One probe on (stored_start, stored_end) when the db has it.
+            let fast = junction_db.and_then(|db| db.lookup_stored(donor_fwd, acceptor_fwd));
+            let fast_hit = fast
+                .flatten()
+                .filter(|j| j.chr_idx as usize == cluster.chr_idx);
+            let db_strand = if fast.is_some() {
+                fast_hit.map(|j| j.strand)
+            } else {
+                junction_db.and_then(|db| {
+                    [1u8, 2, 0]
+                        .into_iter()
+                        .find(|&s| db.is_annotated(cluster.chr_idx, donor_fwd, acceptor_fwd, s))
+                })
+            };
             let is_annotated = sjdb_junction.is_some() || db_strand.is_some();
             let mut annotated_strand = sjdb_junction.map(|pj| pj.strand).or(db_strand);
 
@@ -1738,17 +1747,28 @@ fn stitch_align_in_place(
             // coordinate (the score was taken at the flushed position, which
             // is equivalent on the repeat).
             if is_annotated && sjdb_junction.is_none() {
-                let donor_fwd = (donor_sa as i64 + jr_shift as i64) as u64;
-                let acceptor_fwd = donor_fwd + del as u64 - 1;
-                let prepared = &index.prepared_junctions;
-                let hit = prepared
-                    .binary_search_by(|p| {
-                        p.stored_start()
-                            .cmp(&donor_fwd)
-                            .then(p.stored_end().cmp(&acceptor_fwd))
-                    })
-                    .ok()
-                    .map(|k| &prepared[k]);
+                let hit = if fast.is_some() {
+                    fast_hit.copied()
+                } else {
+                    let prepared = &index.prepared_junctions;
+                    prepared
+                        .binary_search_by(|p| {
+                            p.stored_start()
+                                .cmp(&donor_fwd)
+                                .then(p.stored_end().cmp(&acceptor_fwd))
+                        })
+                        .ok()
+                        .map(|k| {
+                            let pj = &prepared[k];
+                            crate::junction::StitchJunction {
+                                chr_idx: pj.chr_idx as u32,
+                                strand: pj.strand,
+                                motif: pj.motif,
+                                shift_left: pj.shift_left,
+                                shift_right: pj.shift_right,
+                            }
+                        })
+                };
                 if let Some(pj) = hit {
                     // STAR's sjStr is `sjdbStrand` of this very entry.
                     annotated_strand = Some(pj.strand);
