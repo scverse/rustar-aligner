@@ -28,6 +28,64 @@ fn bgzf_compression(level: i32) -> bgzf::io::writer::CompressionLevel {
     }
 }
 
+/// A `RecordBuf` that hands the BAM encoder its quality scores as a raw slice.
+///
+/// noodles' `RecordBuf` passes its sequence raw but its quality scores through
+/// a boxed per-byte iterator; the raw path applies the same `<= 93` check and
+/// writes the same bytes. Every other method delegates to the `RecordBuf`.
+struct RawQual<'a>(&'a RecordBuf);
+
+impl sam::alignment::Record for RawQual<'_> {
+    fn name(&self) -> Option<&bstr::BStr> {
+        sam::alignment::Record::name(self.0)
+    }
+    fn flags(&self) -> std::io::Result<sam::alignment::record::Flags> {
+        sam::alignment::Record::flags(self.0)
+    }
+    fn reference_sequence_id<'r, 'h: 'r>(
+        &'r self,
+        header: &'h sam::Header,
+    ) -> Option<std::io::Result<usize>> {
+        sam::alignment::Record::reference_sequence_id(self.0, header)
+    }
+    fn alignment_start(&self) -> Option<std::io::Result<noodles::core::Position>> {
+        sam::alignment::Record::alignment_start(self.0)
+    }
+    fn mapping_quality(&self) -> Option<std::io::Result<sam::alignment::record::MappingQuality>> {
+        sam::alignment::Record::mapping_quality(self.0)
+    }
+    fn cigar(&self) -> Box<dyn sam::alignment::record::Cigar + '_> {
+        sam::alignment::Record::cigar(self.0)
+    }
+    fn mate_reference_sequence_id<'r, 'h: 'r>(
+        &'r self,
+        header: &'h sam::Header,
+    ) -> Option<std::io::Result<usize>> {
+        sam::alignment::Record::mate_reference_sequence_id(self.0, header)
+    }
+    fn mate_alignment_start(&self) -> Option<std::io::Result<noodles::core::Position>> {
+        sam::alignment::Record::mate_alignment_start(self.0)
+    }
+    fn template_length(&self) -> std::io::Result<i32> {
+        sam::alignment::Record::template_length(self.0)
+    }
+    fn sequence(&self) -> Box<dyn sam::alignment::record::Sequence + '_> {
+        sam::alignment::Record::sequence(self.0)
+    }
+    fn quality_scores(&self) -> Box<dyn sam::alignment::record::QualityScores + '_> {
+        sam::alignment::Record::quality_scores(self.0)
+    }
+    fn data(&self) -> Box<dyn sam::alignment::record::Data<'_> + '_> {
+        sam::alignment::Record::data(self.0)
+    }
+    fn sequence_ref(&self) -> sam::alignment::record::SequenceRef<'_> {
+        sam::alignment::Record::sequence_ref(self.0)
+    }
+    fn quality_scores_ref(&self) -> sam::alignment::record::QualityScoresRef<'_> {
+        sam::alignment::record::QualityScoresRef::Raw(self.0.quality_scores().as_ref())
+    }
+}
+
 /// Create a BGZF writer with the given STAR compression level.
 ///
 /// `threads > 1` compresses blocks on that many dedicated worker threads
@@ -114,6 +172,11 @@ const DEFAULT_BAM_SORT_RAM: u64 = 512 << 20;
 /// containers are often lower). Above this, runs are merged in balanced passes,
 /// costing one extra read/write of the data per `log64(runs)` level.
 const MAX_OPEN_RUNS: usize = 64;
+
+/// BGZF level of spill runs: stored (0). Runs are scratch read back once, so
+/// deflating them and inflating them again in the merge only costs CPU; the
+/// final output keeps `--outBAMcompression`. Temp disk use grows ~3x.
+const SPILL_COMPRESSION: i32 = 0;
 
 fn resolve_bam_sort_ram(params: &Parameters) -> u64 {
     if params.limit_bam_sort_ram > 0 {
@@ -206,7 +269,8 @@ impl CoordinateSorter {
         self.keys.reserve(batch.len());
         for record in batch {
             self.encoder.get_mut().clear();
-            self.encoder.write_alignment_record(&self.header, record)?;
+            self.encoder
+                .write_alignment_record(&self.header, &RawQual(record))?;
             let raw = self.encoder.get_ref();
             // Fill chunks in order; a new chunk (or a reused one too small for
             // an oversized record) is sized to take the record whole.
@@ -277,7 +341,7 @@ impl CoordinateSorter {
         // runs carry only record blocks and never re-parse reference names.
         let mut writer = make_bgzf_writer(
             BufWriter::new(temp.as_file().try_clone()?),
-            self.compression,
+            SPILL_COMPRESSION,
             self.threads,
         )?;
         for entry in &self.keys {
@@ -361,7 +425,7 @@ impl CoordinateSorter {
                 let temp = self.new_run()?;
                 let mut writer = bam::io::Writer::from(make_bgzf_writer(
                     BufWriter::new(temp.as_file().try_clone()?),
-                    self.compression,
+                    SPILL_COMPRESSION,
                     self.threads,
                 )?);
                 self.merge(&group, false, &mut writer, None)?;
@@ -433,7 +497,7 @@ impl CoordinateSorter {
                     .read_record_buf(&self.header, &mut decoded)
                     .map_err(|source| Error::Alignment(format!("BAM sort merge: {source}")))?;
                 finalize(&mut decoded);
-                writer.write_alignment_record(&self.header, &decoded)?;
+                writer.write_alignment_record(&self.header, &RawQual(&decoded))?;
             } else {
                 writer.get_mut().write_all(raw)?;
             }
@@ -525,7 +589,8 @@ impl<W: Write + Send + 'static> BamWriter<W> {
     /// * `batch` - Slice of records to write
     pub fn write_batch(&mut self, batch: &[RecordBuf]) -> Result<(), Error> {
         for record in batch {
-            self.writer.write_alignment_record(&self.header, record)?;
+            self.writer
+                .write_alignment_record(&self.header, &RawQual(record))?;
         }
         Ok(())
     }
