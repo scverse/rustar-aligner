@@ -95,8 +95,7 @@ impl Seed {
         debug_name: &str,
     ) -> Result<Vec<Seed>, Error> {
         Self::find_seeds_frags(
-            &[(read_seq, frag_offset, debug_name)],
-            lread,
+            &[(read_seq, frag_offset, debug_name, lread)],
             index,
             min_seed_length,
             params,
@@ -105,13 +104,13 @@ impl Seed {
         .unwrap()
     }
 
-    /// [`Self::find_seeds_at`] for several fragments of one read (the two mates
-    /// of a pair) at once: every fragment's seed chains run interleaved, so
+    /// [`Self::find_seeds_at`] for several fragments at once (the two mates
+    /// of a pair, or several single-end reads), each `(seq, frag_offset,
+    /// debug_name, lread)`: every fragment's seed chains run interleaved, so
     /// their cache misses overlap. Each fragment's seeds are stored, sorted and
     /// checked exactly as a call of its own would; results are in `frags` order.
     pub fn find_seeds_frags(
-        frags: &[(&[u8], usize, &str)],
-        lread: usize,
+        frags: &[(&[u8], usize, &str, usize)],
         index: &GenomeIndex,
         min_seed_length: usize,
         params: &Parameters,
@@ -130,7 +129,7 @@ impl Seed {
         }
         let plans: Vec<Plan> = frags
             .iter()
-            .map(|&(read_seq, _, _)| {
+            .map(|&(read_seq, _, _, _)| {
                 let read_len = read_seq.len();
                 // STAR splits the read on `N` before seeding and searches each good
                 // piece independently (`ReadAlign_mapOneRead.cpp:17,43`), so no seed can
@@ -162,7 +161,7 @@ impl Seed {
         // order), tagged with their fragment.
         let mut chains = Vec::new();
         let mut owner = Vec::new();
-        for (f, (&(read_seq, frag_offset, debug_name), plan)) in
+        for (f, (&(read_seq, frag_offset, debug_name, lread), plan)) in
             frags.iter().zip(&plans).enumerate()
         {
             let read_len = read_seq.len();

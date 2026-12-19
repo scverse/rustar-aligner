@@ -1464,6 +1464,12 @@ const PIPELINE_DEPTH: usize = 2;
 /// burnt for nothing. Jobs of up to 64 reads cut that churn; the `2n / threads`
 /// bound keeps at least about `threads / 2` jobs per batch (three batches are in
 /// flight) so a larger pool still has work for every thread.
+/// Solo reads whose seed chains run interleaved in one call (see `align_reads_solo`).
+const SOLO_SEED_READS: usize = 8;
+/// Pairs whose seed chains run interleaved in one call (see `align_reads_paired_end`).
+/// Timed on 2x75 pairs: 4 beat 1, 2 and 8 at 16 threads and the parent at 8 threads.
+const PE_SEED_PAIRS: usize = 4;
+
 fn par_min_len(n: usize) -> usize {
     (2 * n / rayon::current_num_threads()).clamp(1, 64)
 }
@@ -2548,6 +2554,10 @@ fn align_reads_single_end<W: AlignmentWriter + ?Sized>(
     // Shared, 'static parameters for the per-batch aligner tasks spawned below.
     let params_arc = Arc::new(params.clone());
     let wasp_ctx = load_wasp_context(params, index)?;
+    // With TranscriptomeSAM the writer thread sets the pace and finished batches
+    // queue behind it: coarser jobs (half as many) let idle workers sleep instead
+    // of spinning, at the same wall time.
+    let job_shift = u32::from(tr_writer.is_some());
 
     let process = {
         let index = Arc::clone(index);
@@ -2576,7 +2586,7 @@ fn align_reads_single_end<W: AlignmentWriter + ?Sized>(
             };
             let mut out: BatchOut<AlignmentBatchResults> = batch
                 .par_iter()
-                .with_min_len(par_min_len(batch.len()))
+                .with_min_len(par_min_len(batch.len()) << job_shift)
                 .enumerate()
                 .map(|(read_idx, read)| {
                     // --outSAMreadID Number: replace the output QNAME with the
@@ -2586,12 +2596,12 @@ fn align_reads_single_end<W: AlignmentWriter + ?Sized>(
                     let read_no = stage2.map_or(base + read_idx as u64, |s| s.read_idx[read_idx]);
                     let out_read_name = output_read_name(params, read_no, &read.name);
                     #[allow(clippy::needless_borrow)]
-                    let index = Arc::clone(&index);
+                    let index = &index;
                     #[allow(clippy::needless_borrow)]
-                    let stats = Arc::clone(&stats);
+                    let stats = &stats;
                     #[allow(clippy::needless_borrow)]
-                    let sj_stats = Arc::clone(&sj_stats);
-                    let quant = quant.as_ref().map(Arc::clone);
+                    let sj_stats = &sj_stats;
+                    let quant = quant.as_ref();
 
                     // Apply clipping: fixed Nbases + 3' adapter (clip_mate), or
                     // CellRanger4's TSO and poly-A (clip_mate_cr4), then trim.
@@ -2604,7 +2614,7 @@ fn align_reads_single_end<W: AlignmentWriter + ?Sized>(
 
                     let mut buffer = BufferedSamRecords::new(params.out_sam_attributes);
                     let mut chimeric_alns = Vec::new();
-                    let tr_local = tr.as_ref().map(Arc::clone);
+                    let tr_local = tr.as_ref();
 
                     // Record read bases for Log.final.out
                     if stage2.is_none() {
@@ -2615,7 +2625,7 @@ fn align_reads_single_end<W: AlignmentWriter + ?Sized>(
                     if clipped_seq.is_empty() {
                         stats.record_alignment(0, max_multimaps);
                         stats.record_unmapped_reason(crate::stats::UnmappedReason::Other);
-                        if let Some(ref q) = quant {
+                        if let Some(q) = quant {
                             q.count_se_read(&[], 0);
                         }
                         if rules.output_unmapped {
@@ -2662,9 +2672,9 @@ fn align_reads_single_end<W: AlignmentWriter + ?Sized>(
                         match stage2 {
                             Some(s) => crate::align::stitch::with_bysj_novel_filter(
                                 Arc::clone(&s.novel),
-                                || align_read(&clipped_seq, &read.name, &index, params),
+                                || align_read(&clipped_seq, &read.name, index, params),
                             ),
-                            None => align_read(&clipped_seq, &read.name, &index, params),
+                            None => align_read(&clipped_seq, &read.name, index, params),
                         }?;
 
                     // Collect chimeric alignments if enabled
@@ -2721,10 +2731,10 @@ fn align_reads_single_end<W: AlignmentWriter + ?Sized>(
                     // unannotated junction is held (STAR `outFilterBySJout`).
                     let is_unique = transcripts.len() == 1;
                     if by_sjout && stage2.is_none() {
-                        record_read_junctions(&transcripts, &index, &sj_stats1, is_unique);
+                        record_read_junctions(&transcripts, index, &sj_stats1, is_unique);
                         if transcripts
                             .iter()
-                            .any(|t| has_unannotated_junction(t, &index))
+                            .any(|t| has_unannotated_junction(t, index))
                         {
                             return Ok(AlignmentBatchResults {
                                 sam_records: buffer,
@@ -2741,7 +2751,7 @@ fn align_reads_single_end<W: AlignmentWriter + ?Sized>(
 
                     // Record stats (atomic, lock-free)
                     record_single_stats(
-                        &stats,
+                        stats,
                         &transcripts,
                         n_for_mapq,
                         unmapped_reason,
@@ -2749,12 +2759,12 @@ fn align_reads_single_end<W: AlignmentWriter + ?Sized>(
                     );
 
                     // Gene-level quantification (lock-free atomic counts)
-                    if let Some(ref q) = quant {
+                    if let Some(q) = quant {
                         q.count_se_read(&transcripts, n_for_mapq);
                     }
 
                     // Record junction statistics (per-read dedup, fix A)
-                    record_read_junctions(&transcripts, &index, &sj_stats, is_unique);
+                    record_read_junctions(&transcripts, index, sj_stats, is_unique);
 
                     // --outWigType bedGraph: this read's coverage contribution is
                     // its reported alignments (same set written to SAM: mapped and
@@ -2808,7 +2818,7 @@ fn align_reads_single_end<W: AlignmentWriter + ?Sized>(
                                     &transcripts,
                                     &clipped_seq,
                                     &read.name,
-                                    &index,
+                                    index,
                                     ctx,
                                     params.out_sam_attributes,
                                 )?;
@@ -2829,7 +2839,7 @@ fn align_reads_single_end<W: AlignmentWriter + ?Sized>(
                     )?;
 
                     // Transcriptome SAM projection for --quantMode TranscriptomeSAM.
-                    let transcriptome_records: TrRecords = if let Some(ref tidx) = tr_local {
+                    let transcriptome_records: TrRecords = if let Some(tidx) = tr_local {
                         build_transcriptome_records_se(
                             &transcripts,
                             &out_read_name,
@@ -2970,7 +2980,7 @@ fn align_reads_solo<W: AlignmentWriter + ?Sized>(
     sj_stats: &std::sync::Arc<crate::junction::SpliceJunctionStats>,
     solo_ctx: &std::sync::Arc<crate::solo::SoloContext>,
 ) -> anyhow::Result<()> {
-    use crate::align::read_align::align_read;
+    use crate::align::read_align::align_read_seeded;
     use crate::io::fastq::clip_read;
     use crate::io::sam::{BufferedSamRecords, SamWriter};
     use rayon::prelude::*;
@@ -3043,167 +3053,246 @@ fn align_reads_solo<W: AlignmentWriter + ?Sized>(
                     } else {
                         Vec::new()
                     };
+                    // Seed SOLO_SEED_READS consecutive reads together, so their seed
+                    // chains interleave and more genome loads are in flight per yield
+                    // round; jobs keep their size in reads (min_len scaled down).
                     let mut out: BatchOut<SoloReadProduct> = batch
-                        .par_iter()
-                        .with_min_len(par_min_len(batch.len()))
+                        .par_chunks(SOLO_SEED_READS)
+                        .with_min_len(par_min_len(batch.len()).div_ceil(SOLO_SEED_READS))
                         .enumerate()
-                        .map(|(read_idx, sread)| {
-                            let index = Arc::clone(index);
-                            let stats = Arc::clone(&stats);
-                            let sj_stats = Arc::clone(&sj_stats);
-                            let solo = Arc::clone(&solo);
-
-                            let read = &sread.cdna;
-                            // --outSAMreadID Number: numeric output QNAME (1-based input order).
-                            let out_read_name =
-                                output_read_name(params, base + read_idx as u64, &read.name);
+                        .flat_map_iter(|(chunk_idx, chunk)| {
+                            let base_idx = chunk_idx * SOLO_SEED_READS;
                             // Clip amounts against the original read; the clipped bases
                             // are soft-clipped in the output (STARsolo convention).
                             // CellRanger4 follows STAR's `ClipMate::clip` order: fixed
                             // 5' bases, TSO, then fixed 3' bases and the poly-A tail.
-                            let (total_clip5p, total_clip3p) = if cr4_clip {
-                                crate::clip::clip_mate_cr4(
-                                    &read.sequence,
-                                    &cr4_params,
-                                    cr4_tso[read_idx],
-                                )
-                            } else {
-                                (clip5p, clip3p)
-                            };
-                            let (clipped_seq, clipped_qual) = clip_read(
-                                &read.sequence,
-                                &read.quality,
-                                total_clip5p,
-                                total_clip3p,
-                            );
-                            let mut buffer = BufferedSamRecords::new(params.out_sam_attributes);
-                            stats.record_read_bases(clipped_seq.len() as u64);
-                            solo.record_qualities(sread.barcode_q30, &[&clipped_qual]);
-
-                            if clipped_seq.is_empty() {
-                                stats.record_alignment(0, max_multimaps);
-                                stats.record_unmapped_reason(crate::stats::UnmappedReason::Other);
-                                // No alignment → barcode still counts toward stats (unmapped → no gene).
-                                let outcome = solo.process_read(
-                                    &[],
-                                    0,
-                                    sread.barcode.as_ref().map_err(|m| *m),
-                                    &[],
-                                );
-                                return Ok(SoloReadProduct::new(buffer, outcome));
-                            }
-
-                            let (transcripts, _chimeric, n_for_mapq, unmapped_reason, best_tr) =
-                                align_read(&clipped_seq, &read.name, &index, params)?;
-
-                            record_single_stats(
-                                &stats,
-                                &transcripts,
-                                n_for_mapq,
-                                unmapped_reason,
-                                max_multimaps,
-                            );
-
-                            let is_unique = transcripts.len() == 1;
-                            record_read_junctions(&transcripts, &index, &sj_stats, is_unique);
-
-                            // SJ feature: the junctions crossed by a uniquely-mapped read
-                            // (absolute intron coords), mapped to SJ.out.tab rows at output.
-                            let junctions: Vec<(u64, u64)> =
-                                if solo.sj_enabled && is_unique && transcripts[0].n_junction > 0 {
-                                    extract_junction_keys(&transcripts[0], &index)
-                                        .into_iter()
-                                        .map(|k| (k.intron_start, k.intron_end))
-                                        .collect()
-                                } else {
-                                    Vec::new()
-                                };
-
-                            // Solo quantification (CB match + UMI check + gene
-                            // assignment).
-                            let (mut outcome, cb_corrected) = if solo_rules.tag_out_only {
-                                solo_tag_out(&solo, &sread.barcode)
-                            } else {
-                                (
-                                    solo.process_read(
-                                        &transcripts,
-                                        transcripts.len(),
-                                        sread.barcode.as_ref().map_err(|m| *m),
-                                        &junctions,
-                                    ),
-                                    None,
-                                )
-                            };
-                            // CB/UB: tie this read's count records to its input
-                            // index so collapsing can fill STAR's readInfo.
-                            let read_index = (base + read_idx as u64) as u32;
-                            if solo_rules.track_read_info {
-                                outcome.set_read_index(read_index);
-                            }
-
-                            // Build SAM records for the cDNA alignment.
-                            rules.build_records(
-                                &mut buffer,
-                                transcripts.is_empty(),
-                                transcripts.len() <= max_multimaps,
-                                |buffer| {
-                                    buffer.push(SamWriter::build_unmapped_record(
-                                        &out_read_name,
-                                        &clipped_seq,
-                                        &clipped_qual,
-                                        params,
-                                        unmapped_reason
-                                            .unwrap_or(crate::stats::UnmappedReason::Other),
-                                        best_tr,
-                                    )?);
-                                    Ok(())
-                                },
-                                |buffer| {
-                                    // Soft-clip ALL trimmed bases (CR4 TSO/polyA + fixed
-                                    // clip5p/clip3p) against the original read, matching
-                                    // STARsolo (e.g. 60M30S). Inert at default 10x.
-                                    let mut records = SamWriter::build_alignment_records(
-                                        &out_read_name,
+                            let clips: Vec<_> = chunk
+                                .iter()
+                                .enumerate()
+                                .map(|(j, sread)| {
+                                    let read = &sread.cdna;
+                                    let (total_clip5p, total_clip3p) = if cr4_clip {
+                                        crate::clip::clip_mate_cr4(
+                                            &read.sequence,
+                                            &cr4_params,
+                                            cr4_tso[base_idx + j],
+                                        )
+                                    } else {
+                                        (clip5p, clip3p)
+                                    };
+                                    let (clipped_seq, clipped_qual) = clip_read(
                                         &read.sequence,
                                         &read.quality,
                                         total_clip5p,
                                         total_clip3p,
-                                        &transcripts,
-                                        &index.genome,
-                                        params,
-                                        n_for_mapq,
-                                    )?;
-                                    if solo_rules
-                                        .tags
-                                        .intersects(crate::params::SamAttributes::SOLO_GENE_TAGS)
-                                    {
-                                        add_gene_tags_in_output_order(
-                                            &mut records,
-                                            solo.gene_tag_values(&transcripts),
-                                            |i| transcripts[i].output_rank,
-                                            1,
-                                            solo_rules.tags,
-                                        );
-                                    }
-                                    for record in records {
-                                        buffer.push(record);
-                                    }
-                                    Ok(())
-                                },
-                            )?;
-
-                            add_solo_read_tags(
-                                &mut buffer,
+                                    );
+                                    (total_clip5p, total_clip3p, clipped_seq, clipped_qual)
+                                })
+                                .collect();
+                            // Each read is its own fragment, seeded exactly as `align_read` would.
+                            let frags: Vec<(&[u8], usize, &str, usize)> = chunk
+                                .iter()
+                                .zip(&clips)
+                                .map(|(sread, c)| {
+                                    let name = sread.cdna.name.as_str();
+                                    let debug = !params.read_name_filter.is_empty()
+                                        && name == params.read_name_filter;
+                                    (c.2.as_slice(), 0, if debug { name } else { "" }, c.2.len())
+                                })
+                                .collect();
+                            let seeds = crate::align::seed::Seed::find_seeds_frags(
+                                &frags,
+                                index,
+                                params.seed_map_min,
                                 params,
-                                &solo_rules,
-                                sread.barcode.as_ref().ok(),
-                                sread.barcode_read.as_ref(),
-                                outcome.barcode.take(),
-                                cb_corrected,
-                                read_index,
                             );
+                            chunk
+                                .iter()
+                                .zip(clips)
+                                .zip(seeds)
+                                .enumerate()
+                                .map(
+                                    |(
+                                        j,
+                                        (
+                                            (
+                                                sread,
+                                                (
+                                                    total_clip5p,
+                                                    total_clip3p,
+                                                    clipped_seq,
+                                                    clipped_qual,
+                                                ),
+                                            ),
+                                            seeds,
+                                        ),
+                                    )| {
+                                        let read_idx = base_idx + j;
+                                        let stats = &stats;
+                                        let sj_stats = &sj_stats;
+                                        let solo = &solo;
 
-                            Ok(SoloReadProduct::new(buffer, outcome))
+                                        let read = &sread.cdna;
+                                        // --outSAMreadID Number: numeric output QNAME (1-based input order).
+                                        let out_read_name = output_read_name(
+                                            params,
+                                            base + read_idx as u64,
+                                            &read.name,
+                                        );
+                                        let mut buffer =
+                                            BufferedSamRecords::new(params.out_sam_attributes);
+                                        stats.record_read_bases(clipped_seq.len() as u64);
+                                        solo.record_qualities(sread.barcode_q30, &[&clipped_qual]);
+
+                                        if clipped_seq.is_empty() {
+                                            stats.record_alignment(0, max_multimaps);
+                                            stats.record_unmapped_reason(
+                                                crate::stats::UnmappedReason::Other,
+                                            );
+                                            // No alignment → barcode still counts toward stats (unmapped → no gene).
+                                            let outcome = solo.process_read(
+                                                &[],
+                                                0,
+                                                sread.barcode.as_ref().map_err(|m| *m),
+                                                &[],
+                                            );
+                                            return Ok(SoloReadProduct::new(buffer, outcome));
+                                        }
+
+                                        let (
+                                            transcripts,
+                                            _chimeric,
+                                            n_for_mapq,
+                                            unmapped_reason,
+                                            best_tr,
+                                        ) = align_read_seeded(
+                                            &clipped_seq,
+                                            &read.name,
+                                            index,
+                                            params,
+                                            seeds?,
+                                        )?;
+
+                                        record_single_stats(
+                                            stats,
+                                            &transcripts,
+                                            n_for_mapq,
+                                            unmapped_reason,
+                                            max_multimaps,
+                                        );
+
+                                        let is_unique = transcripts.len() == 1;
+                                        record_read_junctions(
+                                            &transcripts,
+                                            index,
+                                            sj_stats,
+                                            is_unique,
+                                        );
+
+                                        // SJ feature: the junctions crossed by a uniquely-mapped read
+                                        // (absolute intron coords), mapped to SJ.out.tab rows at output.
+                                        let junctions: Vec<(u64, u64)> = if solo.sj_enabled
+                                            && is_unique
+                                            && transcripts[0].n_junction > 0
+                                        {
+                                            extract_junction_keys(&transcripts[0], index)
+                                                .into_iter()
+                                                .map(|k| (k.intron_start, k.intron_end))
+                                                .collect()
+                                        } else {
+                                            Vec::new()
+                                        };
+
+                                        // Solo quantification (CB match + UMI check + gene
+                                        // assignment).
+                                        let (mut outcome, cb_corrected) = if solo_rules.tag_out_only
+                                        {
+                                            solo_tag_out(solo, &sread.barcode)
+                                        } else {
+                                            (
+                                                solo.process_read(
+                                                    &transcripts,
+                                                    transcripts.len(),
+                                                    sread.barcode.as_ref().map_err(|m| *m),
+                                                    &junctions,
+                                                ),
+                                                None,
+                                            )
+                                        };
+                                        // CB/UB: tie this read's count records to its input
+                                        // index so collapsing can fill STAR's readInfo.
+                                        let read_index = (base + read_idx as u64) as u32;
+                                        if solo_rules.track_read_info {
+                                            outcome.set_read_index(read_index);
+                                        }
+
+                                        // Build SAM records for the cDNA alignment.
+                                        rules.build_records(
+                                            &mut buffer,
+                                            transcripts.is_empty(),
+                                            transcripts.len() <= max_multimaps,
+                                            |buffer| {
+                                                buffer.push(SamWriter::build_unmapped_record(
+                                                    &out_read_name,
+                                                    &clipped_seq,
+                                                    &clipped_qual,
+                                                    params,
+                                                    unmapped_reason.unwrap_or(
+                                                        crate::stats::UnmappedReason::Other,
+                                                    ),
+                                                    best_tr,
+                                                )?);
+                                                Ok(())
+                                            },
+                                            |buffer| {
+                                                // Soft-clip ALL trimmed bases (CR4 TSO/polyA + fixed
+                                                // clip5p/clip3p) against the original read, matching
+                                                // STARsolo (e.g. 60M30S). Inert at default 10x.
+                                                let mut records =
+                                                    SamWriter::build_alignment_records(
+                                                        &out_read_name,
+                                                        &read.sequence,
+                                                        &read.quality,
+                                                        total_clip5p,
+                                                        total_clip3p,
+                                                        &transcripts,
+                                                        &index.genome,
+                                                        params,
+                                                        n_for_mapq,
+                                                    )?;
+                                                if solo_rules.tags.intersects(
+                                                    crate::params::SamAttributes::SOLO_GENE_TAGS,
+                                                ) {
+                                                    add_gene_tags_in_output_order(
+                                                        &mut records,
+                                                        solo.gene_tag_values(&transcripts),
+                                                        |i| transcripts[i].output_rank,
+                                                        1,
+                                                        solo_rules.tags,
+                                                    );
+                                                }
+                                                for record in records {
+                                                    buffer.push(record);
+                                                }
+                                                Ok(())
+                                            },
+                                        )?;
+
+                                        add_solo_read_tags(
+                                            &mut buffer,
+                                            params,
+                                            &solo_rules,
+                                            sread.barcode.as_ref().ok(),
+                                            sread.barcode_read.as_ref(),
+                                            outcome.barcode.take(),
+                                            cb_corrected,
+                                            read_index,
+                                        );
+
+                                        Ok(SoloReadProduct::new(buffer, outcome))
+                                    },
+                                )
+                                .collect::<Vec<_>>()
                         })
                         .collect();
                     for (i, res) in out.iter_mut().enumerate() {
@@ -3322,10 +3411,9 @@ fn align_reads_solo_pe<W: AlignmentWriter + ?Sized>(
                         .with_min_len(par_min_len(batch.len()))
                         .enumerate()
                         .map(|(pair_idx, pread)| {
-                            let index = Arc::clone(index);
-                            let stats = Arc::clone(&stats);
-                            let sj_stats = Arc::clone(&sj_stats);
-                            let solo = Arc::clone(&solo);
+                            let stats = &stats;
+                            let sj_stats = &sj_stats;
+                            let solo = &solo;
                             // --outSAMreadID Number: numeric output QNAME (1-based input order).
                             let out_read_name =
                                 output_read_name(params, base + pair_idx as u64, &pread.mate1.name);
@@ -3351,13 +3439,13 @@ fn align_reads_solo_pe<W: AlignmentWriter + ?Sized>(
                                     &m1_seq,
                                     &m2_seq,
                                     &pread.mate1.name,
-                                    &index,
+                                    index,
                                     params,
                                 )?;
 
                             let pair = PairOutcome::new(&results);
                             record_pair_stats(
-                                &stats,
+                                stats,
                                 &results,
                                 n_for_mapq,
                                 unmapped_reason,
@@ -3368,8 +3456,8 @@ fn align_reads_solo_pe<W: AlignmentWriter + ?Sized>(
                             // both mates / several loci counts once.
                             record_read_junctions(
                                 pair_result_transcripts(&results),
-                                &index,
-                                &sj_stats,
+                                index,
+                                sj_stats,
                                 pair.is_unique,
                             );
 
@@ -3382,7 +3470,7 @@ fn align_reads_solo_pe<W: AlignmentWriter + ?Sized>(
                                     for tr in [&aln.mate1_transcript, &aln.mate2_transcript] {
                                         if tr.n_junction > 0 {
                                             js.extend(
-                                                extract_junction_keys(tr, &index)
+                                                extract_junction_keys(tr, index)
                                                     .into_iter()
                                                     .map(|k| (k.intron_start, k.intron_end)),
                                             );
@@ -3397,7 +3485,7 @@ fn align_reads_solo_pe<W: AlignmentWriter + ?Sized>(
                             // for a both-mapped pair; the mapped mate for a single-mate
                             // alignment.
                             let (mut outcome, cb_corrected) = if solo_rules.tag_out_only {
-                                solo_tag_out(&solo, &pread.barcode)
+                                solo_tag_out(solo, &pread.barcode)
                             } else if !results.is_empty() {
                                 (
                                     solo.process_read_pe(
@@ -3567,7 +3655,7 @@ fn align_reads_paired_end<W: AlignmentWriter + ?Sized>(
     unmapped_writer1: Option<&mut crate::io::fastq::UnmappedFastqWriter>,
     unmapped_writer2: Option<&mut crate::io::fastq::UnmappedFastqWriter>,
 ) -> anyhow::Result<()> {
-    use crate::align::read_align::align_paired_read;
+    use crate::align::read_align::{align_paired_read_seeded, combined_pe_read, pe_seed_frags};
     use crate::io::fastq::{PairedFastqReader, clip_read};
     use crate::io::sam::{BufferedSamRecords, SamWriter};
     use crate::params::OutFilterType;
@@ -3617,6 +3705,10 @@ fn align_reads_paired_end<W: AlignmentWriter + ?Sized>(
     // Shared, 'static parameters for the per-batch aligner tasks spawned below.
     let params_arc = Arc::new(params.clone());
     let wasp_ctx = load_wasp_context(params, index)?;
+    // With TranscriptomeSAM the writer thread sets the pace and finished batches
+    // queue behind it: coarser jobs (half as many) let idle workers sleep instead
+    // of spinning, at the same wall time.
+    let job_shift = u32::from(tr_writer.is_some());
 
     let process = {
         let index = Arc::clone(index);
@@ -3637,386 +3729,496 @@ fn align_reads_paired_end<W: AlignmentWriter + ?Sized>(
             let clip_params_m1 = crate::clip::clip_params_from(params, 0);
             let clip_params_m2 = crate::clip::clip_params_from(params, 1);
             let mut out: BatchOut<AlignmentBatchResults> = batch
-                .par_iter()
-                .with_min_len(par_min_len(batch.len()))
+                .par_chunks(PE_SEED_PAIRS)
+                .with_min_len((par_min_len(batch.len()) << job_shift).div_ceil(PE_SEED_PAIRS))
                 .enumerate()
-                .map(|(pair_idx, paired_read)| {
-                    let read_no = stage2.map_or(base + pair_idx as u64, |s| s.read_idx[pair_idx]);
-                    #[allow(clippy::needless_borrow)]
-                    let index = Arc::clone(&index);
-                    #[allow(clippy::needless_borrow)]
-                    let stats = Arc::clone(&stats);
-                    #[allow(clippy::needless_borrow)]
-                    let sj_stats = Arc::clone(&sj_stats);
-                    let quant = quant.as_ref().map(Arc::clone);
-
-                    // --outSAMreadID Number: numeric output QNAME (1-based input order,
-                    // deterministic via `base`). Applies to the SAM/transcriptome QNAME
-                    // and — for the unmapped-FASTX files — replaces both mate names with
-                    // the shared pair index; the align_paired_read seed name is unchanged.
-                    let out_read_id_number =
-                        params.out_sam_read_id == crate::params::OutSamReadId::Number;
-                    let out_read_name = output_read_name(params, read_no, &paired_read.name);
-                    // STAR's mate 2 record carries mate 1's name and flag, except that a
-                    // FASTA mate 2 keeps its own name.
-                    let fastx_names = |status: &str| {
-                        let name2 = if !out_read_id_number && paired_read.mate2.quality.is_empty() {
-                            &paired_read.mate2.name
-                        } else {
-                            &out_read_name
-                        };
-                        let flag = paired_read.mate1.filter_flag;
-                        (
-                            crate::io::fastq::unmapped_name(&out_read_name, 0, flag, status),
-                            crate::io::fastq::unmapped_name(name2, 1, flag, status),
-                        )
-                    };
-
-                    // Apply clipping to both mates: each mate's adapter position is
-                    // scanned independently (fixed Nbases + 3' adapter Hamming), then trim.
-                    let (m1_clip5p, m1_clip3p) =
-                        crate::clip::clip_mate(&paired_read.mate1.sequence, &clip_params_m1);
-                    let (m2_clip5p, m2_clip3p) =
-                        crate::clip::clip_mate(&paired_read.mate2.sequence, &clip_params_m2);
-                    let (m1_seq, m1_qual) = clip_read(
-                        &paired_read.mate1.sequence,
-                        &paired_read.mate1.quality,
-                        m1_clip5p,
-                        m1_clip3p,
-                    );
-                    let (m2_seq, m2_qual) = clip_read(
-                        &paired_read.mate2.sequence,
-                        &paired_read.mate2.quality,
-                        m2_clip5p,
-                        m2_clip3p,
-                    );
-
-                    let mut buffer = BufferedSamRecords::new(params.out_sam_attributes);
-                    let tr_local = tr.as_ref().map(Arc::clone);
-
-                    // Record read bases for Log.final.out (both mates)
-                    if stage2.is_none() {
-                        stats.record_read_bases(m1_seq.len() as u64 + m2_seq.len() as u64);
-                    }
-
-                    // Skip if either mate is too short after clipping
-                    if m1_seq.is_empty() || m2_seq.is_empty() {
-                        stats.record_alignment(0, max_multimaps);
-                        stats.record_unmapped_reason(crate::stats::UnmappedReason::Other);
-                        if let Some(ref q) = quant {
-                            q.count_pe_read(&[], 0);
-                        }
-                        if rules.output_unmapped {
-                            // Full original mates for unmapped pairs (STAR convention).
-                            let records = SamWriter::build_paired_unmapped_records(
-                                &out_read_name,
+                .flat_map_iter(|(chunk_idx, chunk)| {
+                    let clipped: Vec<_> = chunk
+                        .iter()
+                        .map(|paired_read| {
+                            // Apply clipping to both mates: each mate's adapter position is
+                            // scanned independently (fixed Nbases + 3' adapter Hamming), then trim.
+                            let (m1_clip5p, m1_clip3p) = crate::clip::clip_mate(
                                 &paired_read.mate1.sequence,
-                                &paired_read.mate1.quality,
-                                &paired_read.mate2.sequence,
-                                &paired_read.mate2.quality,
-                                params,
-                                crate::stats::UnmappedReason::Other,
-                                crate::stats::BestTr::default(),
-                            )?;
-                            for record in records {
-                                buffer.push(record);
-                            }
-                        }
-                        let (um1, um2) = if write_unmapped_fastq {
-                            let (fastx_name1, fastx_name2) = fastx_names(" 00");
-                            (
-                                vec![(
-                                    fastx_name1,
-                                    paired_read.mate1.letters(),
-                                    paired_read.mate1.quality.clone(),
-                                )],
-                                vec![(
-                                    fastx_name2,
-                                    paired_read.mate2.letters(),
-                                    paired_read.mate2.quality.clone(),
-                                )],
-                            )
-                        } else {
-                            (Vec::new(), Vec::new())
-                        };
-                        return Ok(AlignmentBatchResults {
-                            sam_records: buffer,
-                            chimeric_alns: Vec::new(),
-                            held: None,
-                            transcriptome_records: TrRecords::default(),
-                            unmapped_mate1: um1,
-                            unmapped_mate2: um2,
-                            signal_contrib: Vec::new(),
-                            signal_n_tr: 0,
-                        });
-                    }
-
-                    // Align paired read (CPU-intensive)
-                    let (results, pe_chimeric, n_for_mapq, unmapped_reason, best_tr) = match stage2
-                    {
-                        Some(s) => crate::align::stitch::with_bysj_novel_filter(
-                            Arc::clone(&s.novel),
-                            || {
-                                align_paired_read(
-                                    &m1_seq,
-                                    &m2_seq,
-                                    &paired_read.name,
-                                    &index,
-                                    params,
-                                )
-                            },
-                        ),
-                        None => {
-                            align_paired_read(&m1_seq, &m2_seq, &paired_read.name, &index, params)
-                        }
-                    }?;
-                    // The chimeric alignments of a held read were output in the
-                    // first stage.
-                    let pe_chimeric = if stage2.is_some() {
-                        Vec::new()
-                    } else {
-                        pe_chimeric
-                    };
-
-                    // --chimOutType WithinBAM: the chimera replaces the read's
-                    // alignments and STAR returns before outputAlignments
-                    // (`ReadAlign_oneRead.cpp:99`); see the single-end path.
-                    if params.chim_out_within_bam() && !pe_chimeric.is_empty() {
-                        stats.record_chimeric();
-                        if results.is_empty() {
-                            stats.record_alignment(n_for_mapq, max_multimaps);
-                            stats.record_unmapped_reason(
-                                unmapped_reason.unwrap_or(crate::stats::UnmappedReason::Other),
+                                &clip_params_m1,
                             );
-                        } else {
-                            stats.record_input_read();
-                        }
-                        let input = crate::chimeric::ChimReadInput {
-                            name: &out_read_name,
-                            seq: [&paired_read.mate1.sequence, &paired_read.mate2.sequence],
-                            qual: [&paired_read.mate1.quality, &paired_read.mate2.quality],
-                            clip: [[m1_clip5p, m1_clip3p], [m2_clip5p, m2_clip3p]],
-                        };
-                        for record in crate::chimeric::build_chimeric_bam_records(
-                            &pe_chimeric,
-                            &input,
-                            &index.genome,
-                            params,
-                        )? {
-                            buffer.push(record);
-                        }
-                        return Ok(AlignmentBatchResults {
-                            sam_records: buffer,
-                            chimeric_alns: pe_chimeric,
-                            held: None,
-                            transcriptome_records: TrRecords::default(),
-                            unmapped_mate1: Vec::new(),
-                            unmapped_mate2: Vec::new(),
-                            signal_contrib: Vec::new(),
-                            signal_n_tr: 0,
-                        });
-                    }
-
-                    // Classify the result for stats and SAM output
-                    let pair = PairOutcome::new(&results);
-
-                    // BySJout, first stage: the junctions of every read count
-                    // towards the novel junction list, and a read with an
-                    // unannotated junction is held (STAR `outFilterBySJout`).
-                    if by_sjout && stage2.is_none() {
-                        record_read_junctions(
-                            pair_result_transcripts(&results),
-                            &index,
-                            &sj_stats1,
-                            pair.is_unique,
-                        );
-                        if pair_result_transcripts(&results)
-                            .into_iter()
-                            .any(|t| has_unannotated_junction(t, &index))
-                        {
-                            return Ok(AlignmentBatchResults {
-                                sam_records: buffer,
-                                chimeric_alns: pe_chimeric,
-                                held: Some(HeldRead::Pe(read_no, paired_read.clone())),
-                                transcriptome_records: TrRecords::default(),
-                                unmapped_mate1: Vec::new(),
-                                unmapped_mate2: Vec::new(),
-                                signal_contrib: Vec::new(),
-                                signal_n_tr: 0,
-                            });
-                        }
-                    }
-
-                    record_pair_stats(&stats, &results, n_for_mapq, unmapped_reason, max_multimaps);
-
-                    // Chimeric stats
-                    if params.chim_segment_min > 0 && !pe_chimeric.is_empty() {
-                        stats.record_chimeric();
-                    }
-
-                    // Gene-level quantification (lock-free atomic counts)
-                    if let Some(ref q) = quant {
-                        q.count_pe_read(&pair.both_mapped, results.len());
-                    }
-
-                    // Record junction statistics
-                    // Per-read junction dedup (fix A): a junction crossed by
-                    // both mates / several loci counts once.
-                    let read_trs = pair_result_transcripts(&results);
-                    record_read_junctions(read_trs, &index, &sj_stats, pair.is_unique);
-
-                    // --outWigType bedGraph: both-mapped pairs' reported alignments,
-                    // both mates per pair (mate1 sense, mate2 flipped). signal_n_tr is
-                    // the pair NH; each mate record is counted in the writer thread.
-                    let signal_n_tr = results.len();
-                    let signal_contrib: Vec<(crate::align::transcript::Transcript, bool)> =
-                        if params.out_wig_bedgraph()
-                            && !pair.both_mapped.is_empty()
-                            && pair.both_mapped.len() <= max_multimaps
-                        {
-                            pair.both_mapped
-                                .iter()
-                                .flat_map(|pa| {
-                                    [
-                                        (pa.mate1_transcript.clone(), false),
-                                        (pa.mate2_transcript.clone(), true),
-                                    ]
-                                })
-                                .collect()
-                        } else {
-                            Vec::new()
-                        };
-
-                    // Build SAM records.
-                    rules.build_records(
-                        &mut buffer,
-                        results.is_empty(),
-                        results.len() <= max_multimaps,
-                        |buffer| {
-                            // Full original mates for unmapped pairs (STAR convention).
-                            for record in SamWriter::build_paired_unmapped_records(
-                                &out_read_name,
+                            let (m2_clip5p, m2_clip3p) = crate::clip::clip_mate(
+                                &paired_read.mate2.sequence,
+                                &clip_params_m2,
+                            );
+                            let (m1_seq, m1_qual) = clip_read(
                                 &paired_read.mate1.sequence,
                                 &paired_read.mate1.quality,
+                                m1_clip5p,
+                                m1_clip3p,
+                            );
+                            let (m2_seq, m2_qual) = clip_read(
                                 &paired_read.mate2.sequence,
                                 &paired_read.mate2.quality,
-                                params,
-                                unmapped_reason.unwrap_or(crate::stats::UnmappedReason::Other),
-                                best_tr,
-                            )? {
-                                buffer.push(record);
-                            }
-                            Ok(())
-                        },
-                        |buffer| {
-                            build_aligned_pair_records(
-                                buffer,
-                                &out_read_name,
-                                [&paired_read.mate1, &paired_read.mate2],
-                                [[m1_clip5p, m1_clip3p], [m2_clip5p, m2_clip3p]],
-                                &results,
-                                &pair,
-                                &index.genome,
-                                params,
-                                n_for_mapq,
-                                |records, paired_alns| {
-                                    // WASP allele-specific filtering: stamp vW/vA/vG by
-                                    // re-mapping the allele-swapped pair (STAR waspMap).
-                                    if let Some(ctx) = &*wasp_ctx {
-                                        crate::wasp::annotate_records_pe(
-                                            records,
-                                            paired_alns,
+                                m2_clip5p,
+                                m2_clip3p,
+                            );
+                            (
+                                (m1_clip5p, m1_clip3p, m2_clip5p, m2_clip3p),
+                                m1_seq,
+                                m1_qual,
+                                m2_seq,
+                                m2_qual,
+                            )
+                        })
+                        .collect();
+                    // Seed the chunk's pairs in one call so their seed chains interleave
+                    // (see `align_reads_solo`); each pair's two fragments as
+                    // `align_paired_read` seeds them.
+                    let combined: Vec<Vec<u8>> = clipped
+                        .iter()
+                        .map(|c| combined_pe_read(&c.1, &c.3))
+                        .collect();
+                    let frags: Vec<_> = chunk
+                        .iter()
+                        .zip(&clipped)
+                        .zip(&combined)
+                        .flat_map(|((paired_read, c), comb)| {
+                            let debug = !params.read_name_filter.is_empty()
+                                && paired_read.name == params.read_name_filter;
+                            pe_seed_frags(
+                                comb,
+                                c.1.len(),
+                                if debug { &paired_read.name } else { "" },
+                            )
+                        })
+                        .collect();
+                    let mut seeds = crate::align::seed::Seed::find_seeds_frags(
+                        &frags,
+                        &index,
+                        params.seed_map_min,
+                        params,
+                    )
+                    .into_iter();
+                    let pair_seeds: Vec<_> = chunk
+                        .iter()
+                        .map(|_| [seeds.next().unwrap(), seeds.next().unwrap()])
+                        .collect();
+                    chunk
+                        .iter()
+                        .zip(clipped)
+                        .zip(pair_seeds)
+                        .enumerate()
+                        .map(
+                            |(
+                                j,
+                                (
+                                    (
+                                        paired_read,
+                                        (
+                                            (m1_clip5p, m1_clip3p, m2_clip5p, m2_clip3p),
+                                            m1_seq,
+                                            m1_qual,
+                                            m2_seq,
+                                            m2_qual,
+                                        ),
+                                    ),
+                                    pair_seeds,
+                                ),
+                            )| {
+                                let pair_idx = chunk_idx * PE_SEED_PAIRS + j;
+                                let read_no =
+                                    stage2.map_or(base + pair_idx as u64, |s| s.read_idx[pair_idx]);
+                                #[allow(clippy::needless_borrow)]
+                                let index = &index;
+                                #[allow(clippy::needless_borrow)]
+                                let stats = &stats;
+                                #[allow(clippy::needless_borrow)]
+                                let sj_stats = &sj_stats;
+                                let quant = quant.as_ref();
+
+                                // --outSAMreadID Number: numeric output QNAME (1-based input order,
+                                // deterministic via `base`). Applies to the SAM/transcriptome QNAME
+                                // and — for the unmapped-FASTX files — replaces both mate names with
+                                // the shared pair index; the align_paired_read seed name is unchanged.
+                                let out_read_id_number =
+                                    params.out_sam_read_id == crate::params::OutSamReadId::Number;
+                                let out_read_name =
+                                    output_read_name(params, read_no, &paired_read.name);
+                                // STAR's mate 2 record carries mate 1's name and flag, except that a
+                                // FASTA mate 2 keeps its own name.
+                                let fastx_names = |status: &str| {
+                                    let name2 = if !out_read_id_number
+                                        && paired_read.mate2.quality.is_empty()
+                                    {
+                                        &paired_read.mate2.name
+                                    } else {
+                                        &out_read_name
+                                    };
+                                    let flag = paired_read.mate1.filter_flag;
+                                    (
+                                        crate::io::fastq::unmapped_name(
+                                            &out_read_name,
+                                            0,
+                                            flag,
+                                            status,
+                                        ),
+                                        crate::io::fastq::unmapped_name(name2, 1, flag, status),
+                                    )
+                                };
+
+                                let mut buffer = BufferedSamRecords::new(params.out_sam_attributes);
+                                let tr_local = tr.as_ref();
+
+                                // Record read bases for Log.final.out (both mates)
+                                if stage2.is_none() {
+                                    stats.record_read_bases(
+                                        m1_seq.len() as u64 + m2_seq.len() as u64,
+                                    );
+                                }
+
+                                // Skip if either mate is too short after clipping
+                                if m1_seq.is_empty() || m2_seq.is_empty() {
+                                    stats.record_alignment(0, max_multimaps);
+                                    stats.record_unmapped_reason(
+                                        crate::stats::UnmappedReason::Other,
+                                    );
+                                    if let Some(q) = quant {
+                                        q.count_pe_read(&[], 0);
+                                    }
+                                    if rules.output_unmapped {
+                                        // Full original mates for unmapped pairs (STAR convention).
+                                        let records = SamWriter::build_paired_unmapped_records(
+                                            &out_read_name,
+                                            &paired_read.mate1.sequence,
+                                            &paired_read.mate1.quality,
+                                            &paired_read.mate2.sequence,
+                                            &paired_read.mate2.quality,
+                                            params,
+                                            crate::stats::UnmappedReason::Other,
+                                            crate::stats::BestTr::default(),
+                                        )?;
+                                        for record in records {
+                                            buffer.push(record);
+                                        }
+                                    }
+                                    let (um1, um2) = if write_unmapped_fastq {
+                                        let (fastx_name1, fastx_name2) = fastx_names(" 00");
+                                        (
+                                            vec![(
+                                                fastx_name1,
+                                                paired_read.mate1.letters(),
+                                                paired_read.mate1.quality.clone(),
+                                            )],
+                                            vec![(
+                                                fastx_name2,
+                                                paired_read.mate2.letters(),
+                                                paired_read.mate2.quality.clone(),
+                                            )],
+                                        )
+                                    } else {
+                                        (Vec::new(), Vec::new())
+                                    };
+                                    return Ok(AlignmentBatchResults {
+                                        sam_records: buffer,
+                                        chimeric_alns: Vec::new(),
+                                        held: None,
+                                        transcriptome_records: TrRecords::default(),
+                                        unmapped_mate1: um1,
+                                        unmapped_mate2: um2,
+                                        signal_contrib: Vec::new(),
+                                        signal_n_tr: 0,
+                                    });
+                                }
+
+                                // Align paired read (CPU-intensive)
+                                let (results, pe_chimeric, n_for_mapq, unmapped_reason, best_tr) =
+                                    match stage2 {
+                                        Some(s) => crate::align::stitch::with_bysj_novel_filter(
+                                            Arc::clone(&s.novel),
+                                            || {
+                                                align_paired_read_seeded(
+                                                    &m1_seq,
+                                                    &m2_seq,
+                                                    &paired_read.name,
+                                                    index,
+                                                    params,
+                                                    Some(pair_seeds),
+                                                )
+                                            },
+                                        ),
+                                        None => align_paired_read_seeded(
                                             &m1_seq,
                                             &m2_seq,
                                             &paired_read.name,
-                                            &index,
-                                            ctx,
-                                            params.out_sam_attributes,
-                                        )?;
-                                    }
-                                    // --outSAMsplicingStatus Yes: splicing status tag.
-                                    if let Some(tx) =
-                                        quant.as_ref().and_then(|q| q.splice_tag.as_ref())
-                                    {
-                                        crate::quant::splice_status::tag_records_pe(
-                                            records,
-                                            paired_alns,
-                                            tx,
-                                        );
-                                    }
-                                    Ok(())
-                                },
-                            )
-                        },
-                    )?;
+                                            index,
+                                            params,
+                                            Some(pair_seeds),
+                                        ),
+                                    }?;
+                                // The chimeric alignments of a held read were output in the
+                                // first stage.
+                                let pe_chimeric = if stage2.is_some() {
+                                    Vec::new()
+                                } else {
+                                    pe_chimeric
+                                };
 
-                    // Transcriptome SAM projection (both-mapped pairs only)
-                    let transcriptome_records: TrRecords = if let Some(ref tidx) = tr_local {
-                        build_transcriptome_records_pe(
-                            pair.both_mapped.iter().copied(),
-                            &out_read_name,
-                            &m1_seq,
-                            &m1_qual,
-                            &m2_seq,
-                            &m2_qual,
-                            &index.genome,
-                            tidx,
-                            params,
-                            !results.is_empty() && results.len() <= max_multimaps,
-                        )?
-                    } else {
-                        TrRecords::default()
-                    };
-                    // Collect unmapped mates for --outReadsUnmapped Fastx.
-                    // Write both mates if: pair is fully unmapped OR the primary has one mate.
-                    // STAR writes both mates of half-mapped pairs to the unmapped files.
-                    let (unmapped_mate1, unmapped_mate2) = if write_unmapped_fastq {
-                        let pair_unmapped = !matches!(
+                                // --chimOutType WithinBAM: the chimera replaces the read's
+                                // alignments and STAR returns before outputAlignments
+                                // (`ReadAlign_oneRead.cpp:99`); see the single-end path.
+                                if params.chim_out_within_bam() && !pe_chimeric.is_empty() {
+                                    stats.record_chimeric();
+                                    if results.is_empty() {
+                                        stats.record_alignment(n_for_mapq, max_multimaps);
+                                        stats.record_unmapped_reason(
+                                            unmapped_reason
+                                                .unwrap_or(crate::stats::UnmappedReason::Other),
+                                        );
+                                    } else {
+                                        stats.record_input_read();
+                                    }
+                                    let input = crate::chimeric::ChimReadInput {
+                                        name: &out_read_name,
+                                        seq: [
+                                            &paired_read.mate1.sequence,
+                                            &paired_read.mate2.sequence,
+                                        ],
+                                        qual: [
+                                            &paired_read.mate1.quality,
+                                            &paired_read.mate2.quality,
+                                        ],
+                                        clip: [[m1_clip5p, m1_clip3p], [m2_clip5p, m2_clip3p]],
+                                    };
+                                    for record in crate::chimeric::build_chimeric_bam_records(
+                                        &pe_chimeric,
+                                        &input,
+                                        &index.genome,
+                                        params,
+                                    )? {
+                                        buffer.push(record);
+                                    }
+                                    return Ok(AlignmentBatchResults {
+                                        sam_records: buffer,
+                                        chimeric_alns: pe_chimeric,
+                                        held: None,
+                                        transcriptome_records: TrRecords::default(),
+                                        unmapped_mate1: Vec::new(),
+                                        unmapped_mate2: Vec::new(),
+                                        signal_contrib: Vec::new(),
+                                        signal_n_tr: 0,
+                                    });
+                                }
+
+                                // Classify the result for stats and SAM output
+                                let pair = PairOutcome::new(&results);
+
+                                // BySJout, first stage: the junctions of every read count
+                                // towards the novel junction list, and a read with an
+                                // unannotated junction is held (STAR `outFilterBySJout`).
+                                if by_sjout && stage2.is_none() {
+                                    record_read_junctions(
+                                        pair_result_transcripts(&results),
+                                        index,
+                                        &sj_stats1,
+                                        pair.is_unique,
+                                    );
+                                    if pair_result_transcripts(&results)
+                                        .into_iter()
+                                        .any(|t| has_unannotated_junction(t, index))
+                                    {
+                                        return Ok(AlignmentBatchResults {
+                                            sam_records: buffer,
+                                            chimeric_alns: pe_chimeric,
+                                            held: Some(HeldRead::Pe(read_no, paired_read.clone())),
+                                            transcriptome_records: TrRecords::default(),
+                                            unmapped_mate1: Vec::new(),
+                                            unmapped_mate2: Vec::new(),
+                                            signal_contrib: Vec::new(),
+                                            signal_n_tr: 0,
+                                        });
+                                    }
+                                }
+
+                                record_pair_stats(
+                                    stats,
+                                    &results,
+                                    n_for_mapq,
+                                    unmapped_reason,
+                                    max_multimaps,
+                                );
+
+                                // Chimeric stats
+                                if params.chim_segment_min > 0 && !pe_chimeric.is_empty() {
+                                    stats.record_chimeric();
+                                }
+
+                                // Gene-level quantification (lock-free atomic counts)
+                                if let Some(q) = quant {
+                                    q.count_pe_read(&pair.both_mapped, results.len());
+                                }
+
+                                // Record junction statistics
+                                // Per-read junction dedup (fix A): a junction crossed by
+                                // both mates / several loci counts once.
+                                let read_trs = pair_result_transcripts(&results);
+                                record_read_junctions(read_trs, index, sj_stats, pair.is_unique);
+
+                                // --outWigType bedGraph: both-mapped pairs' reported alignments,
+                                // both mates per pair (mate1 sense, mate2 flipped). signal_n_tr is
+                                // the pair NH; each mate record is counted in the writer thread.
+                                let signal_n_tr = results.len();
+                                let signal_contrib: Vec<(
+                                    crate::align::transcript::Transcript,
+                                    bool,
+                                )> = if params.out_wig_bedgraph()
+                                    && !pair.both_mapped.is_empty()
+                                    && pair.both_mapped.len() <= max_multimaps
+                                {
+                                    pair.both_mapped
+                                        .iter()
+                                        .flat_map(|pa| {
+                                            [
+                                                (pa.mate1_transcript.clone(), false),
+                                                (pa.mate2_transcript.clone(), true),
+                                            ]
+                                        })
+                                        .collect()
+                                } else {
+                                    Vec::new()
+                                };
+
+                                // Build SAM records.
+                                rules.build_records(
+                                    &mut buffer,
+                                    results.is_empty(),
+                                    results.len() <= max_multimaps,
+                                    |buffer| {
+                                        // Full original mates for unmapped pairs (STAR convention).
+                                        for record in SamWriter::build_paired_unmapped_records(
+                                            &out_read_name,
+                                            &paired_read.mate1.sequence,
+                                            &paired_read.mate1.quality,
+                                            &paired_read.mate2.sequence,
+                                            &paired_read.mate2.quality,
+                                            params,
+                                            unmapped_reason
+                                                .unwrap_or(crate::stats::UnmappedReason::Other),
+                                            best_tr,
+                                        )? {
+                                            buffer.push(record);
+                                        }
+                                        Ok(())
+                                    },
+                                    |buffer| {
+                                        build_aligned_pair_records(
+                                            buffer,
+                                            &out_read_name,
+                                            [&paired_read.mate1, &paired_read.mate2],
+                                            [[m1_clip5p, m1_clip3p], [m2_clip5p, m2_clip3p]],
+                                            &results,
+                                            &pair,
+                                            &index.genome,
+                                            params,
+                                            n_for_mapq,
+                                            |records, paired_alns| {
+                                                // WASP allele-specific filtering: stamp vW/vA/vG by
+                                                // re-mapping the allele-swapped pair (STAR waspMap).
+                                                if let Some(ctx) = &*wasp_ctx {
+                                                    crate::wasp::annotate_records_pe(
+                                                        records,
+                                                        paired_alns,
+                                                        &m1_seq,
+                                                        &m2_seq,
+                                                        &paired_read.name,
+                                                        index,
+                                                        ctx,
+                                                        params.out_sam_attributes,
+                                                    )?;
+                                                }
+                                                // --outSAMsplicingStatus Yes: splicing status tag.
+                                                if let Some(tx) = quant
+                                                    .as_ref()
+                                                    .and_then(|q| q.splice_tag.as_ref())
+                                                {
+                                                    crate::quant::splice_status::tag_records_pe(
+                                                        records,
+                                                        paired_alns,
+                                                        tx,
+                                                    );
+                                                }
+                                                Ok(())
+                                            },
+                                        )
+                                    },
+                                )?;
+
+                                // Transcriptome SAM projection (both-mapped pairs only)
+                                let transcriptome_records: TrRecords = if let Some(tidx) = tr_local
+                                {
+                                    build_transcriptome_records_pe(
+                                        pair.both_mapped.iter().copied(),
+                                        &out_read_name,
+                                        &m1_seq,
+                                        &m1_qual,
+                                        &m2_seq,
+                                        &m2_qual,
+                                        &index.genome,
+                                        tidx,
+                                        params,
+                                        !results.is_empty() && results.len() <= max_multimaps,
+                                    )?
+                                } else {
+                                    TrRecords::default()
+                                };
+                                // Collect unmapped mates for --outReadsUnmapped Fastx.
+                                // Write both mates if: pair is fully unmapped OR the primary has one mate.
+                                // STAR writes both mates of half-mapped pairs to the unmapped files.
+                                let (unmapped_mate1, unmapped_mate2) = if write_unmapped_fastq {
+                                    let pair_unmapped = !matches!(
                             results.first(),
                             Some(crate::align::read_align::PairedAlignmentResult::BothMapped(
                                 _
                             ))
                         );
-                        if pair_unmapped {
-                            use crate::align::read_align::PairedAlignmentResult;
-                            let status = match results.first() {
-                                Some(PairedAlignmentResult::HalfMapped {
-                                    mate1_is_mapped: true,
-                                    ..
-                                }) => " 10",
-                                Some(PairedAlignmentResult::HalfMapped { .. }) => " 01",
-                                _ => " 00",
-                            };
-                            let (fastx_name1, fastx_name2) = fastx_names(status);
-                            (
-                                vec![(
-                                    fastx_name1,
-                                    paired_read.mate1.letters(),
-                                    paired_read.mate1.quality.clone(),
-                                )],
-                                vec![(
-                                    fastx_name2,
-                                    paired_read.mate2.letters(),
-                                    paired_read.mate2.quality.clone(),
-                                )],
-                            )
-                        } else {
-                            (Vec::new(), Vec::new())
-                        }
-                    } else {
-                        (Vec::new(), Vec::new())
-                    };
+                                    if pair_unmapped {
+                                        use crate::align::read_align::PairedAlignmentResult;
+                                        let status = match results.first() {
+                                            Some(PairedAlignmentResult::HalfMapped {
+                                                mate1_is_mapped: true,
+                                                ..
+                                            }) => " 10",
+                                            Some(PairedAlignmentResult::HalfMapped { .. }) => " 01",
+                                            _ => " 00",
+                                        };
+                                        let (fastx_name1, fastx_name2) = fastx_names(status);
+                                        (
+                                            vec![(
+                                                fastx_name1,
+                                                paired_read.mate1.letters(),
+                                                paired_read.mate1.quality.clone(),
+                                            )],
+                                            vec![(
+                                                fastx_name2,
+                                                paired_read.mate2.letters(),
+                                                paired_read.mate2.quality.clone(),
+                                            )],
+                                        )
+                                    } else {
+                                        (Vec::new(), Vec::new())
+                                    }
+                                } else {
+                                    (Vec::new(), Vec::new())
+                                };
 
-                    Ok(AlignmentBatchResults {
-                        sam_records: buffer,
-                        chimeric_alns: pe_chimeric,
-                        held: None,
-                        transcriptome_records,
-                        unmapped_mate1,
-                        unmapped_mate2,
-                        signal_contrib,
-                        signal_n_tr,
-                    })
+                                Ok(AlignmentBatchResults {
+                                    sam_records: buffer,
+                                    chimeric_alns: pe_chimeric,
+                                    held: None,
+                                    transcriptome_records,
+                                    unmapped_mate1,
+                                    unmapped_mate2,
+                                    signal_contrib,
+                                    signal_n_tr,
+                                })
+                            },
+                        )
+                        .collect::<Vec<_>>()
                 })
                 .collect();
             restore_letters_batch(&mut out, |i| {
