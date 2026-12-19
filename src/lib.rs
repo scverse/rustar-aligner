@@ -651,6 +651,7 @@ fn run_smartseq(
             true,
             false,
             false,
+            false,
         )
         .gene
         {

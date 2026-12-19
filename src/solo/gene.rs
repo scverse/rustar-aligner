@@ -104,6 +104,11 @@ pub struct GeneModel {
     pub transcripts: TranscriptomeIndex,
     /// Solo gene index per transcript; `u32::MAX` if the gene is not listed.
     tr_gene: Vec<u32>,
+    /// STAR's `exSE` of every transcript, flat: exon starts and inclusive ends
+    /// relative to the transcript start, `[s0, e0, s1, e1, ...]` (`u32` as in
+    /// STAR); transcript `tr`'s run is `ex_se[ex_se_off[tr]..ex_se_off[tr + 1]]`.
+    ex_se: Vec<u32>,
+    ex_se_off: Vec<usize>,
 }
 
 impl GeneModel {
@@ -119,6 +124,7 @@ impl GeneModel {
         Self {
             transcripts: TranscriptomeIndex::default(),
             tr_gene,
+            ..Self::default()
         }
     }
 
@@ -140,9 +146,20 @@ impl GeneModel {
                     .unwrap_or(u32::MAX)
             })
             .collect();
+        let mut ex_se = Vec::new();
+        let mut ex_se_off = vec![0];
+        for (exons, &tr_s) in transcripts.tr_exons.iter().zip(&transcripts.tr_start) {
+            let rel = |g: u64| u32::try_from(g - tr_s).expect("transcript longer than 4 Gb");
+            for e in exons {
+                ex_se.extend([rel(e.genome_start), rel(e.genome_end - 1)]);
+            }
+            ex_se_off.push(ex_se.len());
+        }
         GeneModel {
             transcripts,
             tr_gene,
+            ex_se,
+            ex_se_off,
         }
     }
 }
@@ -160,7 +177,9 @@ pub struct GeneSets {
 /// `None` if `x` is outside `[X[0], X[N-1]]`, else the index of the element
 /// `<= x`, the leftmost one if several are equal. Like STAR's loop it never
 /// returns `N-1`.
-fn exon_bound_le_left(x: u64, bound: impl Fn(usize) -> u64, n: usize) -> Option<usize> {
+fn exon_bound_le_left(x: u64, ex_se: &[u32]) -> Option<usize> {
+    let bound = |k: usize| u64::from(ex_se[k]);
+    let n = ex_se.len();
     if x > bound(n - 1) || x < bound(0) {
         return None;
     }
@@ -186,21 +205,14 @@ fn exon_bound_le_left(x: u64, bound: impl Fn(usize) -> u64, n: usize) -> Option<
 fn concordant_with_transcript(
     aln: &Transcript,
     gaps: &[BlockGap],
-    idx: &TranscriptomeIndex,
+    model: &GeneModel,
     tr: usize,
 ) -> bool {
-    let tr_s = idx.tr_start[tr];
-    let exons = &idx.tr_exons[tr];
-    let n_bounds = 2 * exons.len();
+    let tr_s = model.transcripts.tr_start[tr];
     // exSE1: exon starts and inclusive ends, relative to the transcript start.
-    let bound = |k: usize| {
-        let e = &exons[k / 2];
-        if k.is_multiple_of(2) {
-            e.genome_start - tr_s
-        } else {
-            e.genome_end - 1 - tr_s
-        }
-    };
+    let ex_se = &model.ex_se[model.ex_se_off[tr]..model.ex_se_off[tr + 1]];
+    let n_exons = ex_se.len() / 2;
+    let bound = |k: usize| u64::from(ex_se[k]);
     let (mut align_intronic, mut align_spans_exon_intr, mut sj_concordant) = (false, false, true);
     let (mut ex1, mut b_e, mut e_e, mut en_s) = (0usize, 0u64, 0u64, 0u64);
     for (iab, block) in aln.exons.iter().enumerate() {
@@ -212,7 +224,7 @@ fn concordant_with_transcript(
         b_e = block.genome_end - 1 - tr_s;
         let mate_start = iab == 0 || block.i_frag != aln.exons[iab - 1].i_frag; // canonSJ -3
         if mate_start {
-            match exon_bound_le_left(b_s, bound, n_bounds) {
+            match exon_bound_le_left(b_s, ex_se) {
                 Some(i) => ex1 = i / 2,
                 None => return false,
             }
@@ -221,14 +233,14 @@ fn concordant_with_transcript(
                 ex1 += 1; // the junction is this transcript's intron
             } else {
                 sj_concordant = false;
-                match exon_bound_le_left(b_s, bound, n_bounds) {
+                match exon_bound_le_left(b_s, ex_se) {
                     Some(i) => ex1 = i / 2,
                     None => return false,
                 }
             }
         }
         e_e = bound(2 * ex1 + 1);
-        en_s = if ex1 + 1 < exons.len() {
+        en_s = if ex1 + 1 < n_exons {
             bound(2 * (ex1 + 1))
         } else {
             0
@@ -296,7 +308,7 @@ pub fn classify_align(
             };
             if a_g_end < idx.tr_end[tr]
                 && strand_ok
-                && concordant_with_transcript(aln, &gaps, idx, tr)
+                && concordant_with_transcript(aln, &gaps, model, tr)
                 && model.tr_gene[tr] != u32::MAX
             {
                 let g = model.tr_gene[tr];
@@ -479,6 +491,9 @@ fn assignment_of(sense_genes: &[usize]) -> GeneAssignment {
 /// Classify a read in one pass: sense-strand `Gene`/`GeneFull` assignments plus
 /// the CellRanger-style positional region + antisense flag. `want_exon` /
 /// `want_body` skip the corresponding overlap query when a feature is not needed.
+/// `want_region` turns on the exon-overlap query, whose only use is `region`; with
+/// it false, `region` is `None`.
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
 pub fn classify_read(
     transcripts: &[Transcript],
     gene_ann: &GeneAnnotation,
@@ -486,6 +501,7 @@ pub fn classify_read(
     strand: SoloStrand,
     want_exon: bool,
     want_body: bool,
+    want_region: bool,
     want_multi: bool,
 ) -> ReadClass {
     if transcripts.is_empty() {
@@ -528,7 +544,7 @@ pub fn classify_read(
                     );
                 }
                 for tr in transcripts {
-                    if want_exon {
+                    if want_exon && want_region && !exon_any {
                         gene_ann.overlapping_genes_into(tr, &mut raw);
                         exon_any |= !raw.is_empty();
                     }
@@ -549,7 +565,7 @@ pub fn classify_read(
                 body_s.sort_unstable();
                 body_s.dedup();
 
-                let region = if want_exon && want_body {
+                let region = if want_exon && want_body && want_region {
                     Some(if exon_any {
                         Region::Exonic
                     } else if body_any {
@@ -613,6 +629,7 @@ pub fn assign_gene_se(
         strand,
         want_exon,
         !want_exon,
+        false,
         false,
     );
     match feature {
@@ -1101,6 +1118,7 @@ mod tests {
                 SoloStrand::Forward,
                 true,
                 true,
+                true,
                 false,
             )
         };
@@ -1133,6 +1151,7 @@ mod tests {
                 SoloStrand::Forward,
                 true,
                 false,
+                true,
                 false
             )
             .region,
