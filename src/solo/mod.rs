@@ -913,6 +913,51 @@ fn cr4_target(read: &[u8]) -> Vec<u8> {
     target
 }
 
+/// For each 5-mer (2 bits per base, first base high), how many TSO positions carry it.
+const TSO_KMER5_COUNT: [u8; 1024] = {
+    let mut t = [0u8; 1024];
+    let mut i = 0;
+    while i + 5 <= TSO_SEQ.len() {
+        let mut code = 0usize;
+        let mut j = 0;
+        while j < 5 {
+            let b = match TSO_SEQ[i + j] {
+                b'A' => 0,
+                b'C' => 1,
+                b'G' => 2,
+                _ => 3, // TSO_SEQ is pure ACGT
+            };
+            code = (code << 2) | b;
+            j += 1;
+        }
+        t[code] += 1;
+        i += 1;
+    }
+    t
+};
+
+/// Exact pre-filter: false means the CR4 overlap score is provably < 20, so the
+/// clip is 0. A score S = M - 2e >= 20 (M <= 30 matches, e mismatch/N/gap
+/// columns at 2 each) forces e <= 5 and M >= 20 + 2e; the matches lie in at most
+/// e + 1 exact runs, holding >= M - 4(e + 1) >= 6 exact (read, TSO) 5-mer pairs.
+fn cr4_may_clip(read: &[u8]) -> bool {
+    let mut hits = 0u32;
+    let mut code = 0usize;
+    let mut valid = 0u32;
+    for &b in &read[..read.len().min(CR4_READ_LEN)] {
+        if b > 3 {
+            valid = 0;
+            continue;
+        }
+        code = ((code << 2) | b as usize) & 1023;
+        valid += 1;
+        if valid >= 5 {
+            hits += u32::from(TSO_KMER5_COUNT[code]);
+        }
+    }
+    hits >= 6
+}
+
 /// How many reads share one hyalite `Database` in the batched TSO scan. STAR uses
 /// 64 (`ClipCR4::dbN`); throughput here is flat from 128 to 10k, so this is sized
 /// to give rayon enough chunks to spread across cores rather than to tune SIMD.
@@ -935,7 +980,14 @@ pub fn tso_clip_lens_cr4_batch(reads: &[&[u8]]) -> Vec<usize> {
     reads
         .par_chunks(CR4_SCAN_CHUNK)
         .flat_map_iter(|chunk| {
-            let targets: Vec<Vec<u8>> = chunk.iter().map(|r| cr4_target(r)).collect();
+            let mut clips = vec![0usize; chunk.len()];
+            let keep: Vec<usize> = (0..chunk.len())
+                .filter(|&i| cr4_may_clip(chunk[i]))
+                .collect();
+            if keep.is_empty() {
+                return clips;
+            }
+            let targets: Vec<Vec<u8>> = keep.iter().map(|&i| cr4_target(chunk[i])).collect();
             let db = hyalite::Database::builder()
                 .sequences(&targets)
                 .scoring(cr4_scoring().clone())
@@ -947,29 +999,23 @@ pub fn tso_clip_lens_cr4_batch(reads: &[&[u8]]) -> Vec<usize> {
             let Ok(db) = db else {
                 // Should not happen for this fixed shape; degrade to scalar rather
                 // than change results.
-                return chunk
-                    .iter()
-                    .map(|r| tso_clip_len_cr4(r))
-                    .collect::<Vec<_>>();
+                for &i in &keep {
+                    clips[i] = tso_clip_len_cr4(chunk[i]);
+                }
+                return clips;
             };
 
             let mut scratch = hyalite::Scratch::new(&db);
-            let mut hits = Vec::with_capacity(chunk.len());
+            let mut hits = Vec::with_capacity(keep.len());
             db.scan_all(&mut scratch, tso_query(), &mut hits);
             // `scan_all` returns one hit per sequence, in order; the zip relies on it.
-            debug_assert_eq!(hits.len(), chunk.len());
+            debug_assert_eq!(hits.len(), keep.len());
 
-            chunk
-                .iter()
-                .zip(&hits)
-                .map(|(read, hit)| {
-                    if read.is_empty() {
-                        0
-                    } else {
-                        cr4_gate(hit, read.len())
-                    }
-                })
-                .collect::<Vec<_>>()
+            // A kept read has >= 6 bases, so it is never empty.
+            for (&i, hit) in keep.iter().zip(&hits) {
+                clips[i] = cr4_gate(hit, chunk[i].len());
+            }
+            clips
         })
         .collect()
 }
@@ -2473,6 +2519,75 @@ mod tests {
             scalar_ref,
             "tso_clip_lens_cr4_batch vs align_pair"
         );
+    }
+
+    /// The 5-mer pre-filter is exact: every read it skips scores < 20 under the
+    /// full overlap DP, on random reads and on TSO copies with mismatches, Ns,
+    /// insertions and deletions at random offsets.
+    #[test]
+    fn cr4_prefilter_skips_only_sub_gate_reads() {
+        let mut st = 0x7150_F11E_u64;
+        let mut lcg = || {
+            st = st
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            st >> 33
+        };
+        let tso = tso_query().to_vec();
+        let (mut skipped, mut kept) = (0usize, 0usize);
+        for n in 0..20_000 {
+            let mut read: Vec<u8>;
+            if n % 4 == 0 {
+                read = (0..CR4_READ_LEN).map(|_| (lcg() % 4) as u8).collect();
+            } else {
+                let mut r = tso.clone();
+                for _ in 0..(lcg() % 10) {
+                    let p = (lcg() as usize) % (r.len() + 1);
+                    match lcg() % 4 {
+                        0 if p < r.len() => r[p] = ((r[p] as u64 + 1 + lcg() % 3) % 4) as u8,
+                        1 if p < r.len() => r[p] = 4,
+                        2 if p < r.len() => {
+                            r.remove(p);
+                        }
+                        _ => r.insert(p, (lcg() % 4) as u8),
+                    }
+                }
+                let shift = (lcg() % 40) as usize;
+                read = (0..shift).map(|_| (lcg() % 4) as u8).collect();
+                read.extend(r);
+                let len = 20 + (lcg() as usize) % 90;
+                while read.len() < len {
+                    read.push((lcg() % 4) as u8);
+                }
+                read.truncate(len);
+            }
+            let hit = hyalite::align_pair(
+                tso_query(),
+                &cr4_target(&read),
+                cr4_scoring(),
+                hyalite::Mode::Ov,
+                hyalite::SearchType::ScoreEnd,
+            )
+            .expect("align");
+            if cr4_may_clip(&read) {
+                kept += 1;
+            } else {
+                skipped += 1;
+                assert!(
+                    hit.score < 20,
+                    "skipped read scores {}: {read:?}",
+                    hit.score
+                );
+            }
+        }
+        assert!(
+            skipped > 3_000 && kept > 3_000,
+            "skipped {skipped}, kept {kept}"
+        );
+        let refs_owned = synthetic_cr4_reads();
+        let refs: Vec<&[u8]> = refs_owned.iter().map(Vec::as_slice).collect();
+        let dp_only: Vec<usize> = refs.iter().map(|r| tso_clip_len_cr4(r)).collect();
+        assert_eq!(tso_clip_lens_cr4_batch(&refs), dp_only);
     }
 
     /// Faithfulness gate: our CR4 clip — both halves — vs STAR's own C++.
