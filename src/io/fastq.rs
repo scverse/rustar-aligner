@@ -154,6 +154,8 @@ impl Drop for CommandOutput {
 /// FASTQ reader that handles decompression and base encoding
 pub struct FastqReader {
     inner: fastq::io::Reader<Box<dyn BufRead + Send>>,
+    /// Record buffer reused across reads, so its Vecs keep their capacity.
+    rec: fastq::Record,
     /// Signed shift applied to every input quality byte so the rest of the
     /// pipeline always sees Phred+33.
     ///
@@ -218,6 +220,7 @@ impl FastqReader {
 
         Ok(Self {
             inner: fastq_reader,
+            rec: fastq::Record::default(),
             qual_shift: 0,
             name_separators: vec![b'/'],
             pending: std::collections::VecDeque::new(),
@@ -307,8 +310,10 @@ impl FastqReader {
             }
             Some(_) => {}
         }
-        match self.inner.records().next() {
-            Some(Ok(record)) => {
+        match self.inner.read_record(&mut self.rec) {
+            Ok(0) => Ok(None),
+            Ok(_) => {
+                let record = &self.rec;
                 // STAR's check (`readLoad.cpp`). It is also what catches plain
                 // text cut in the quality line, which the parser accepts.
                 if record.sequence().len() != record.quality_scores().len() {
@@ -353,8 +358,7 @@ impl FastqReader {
                     raw_letters,
                 }))
             }
-            Some(Err(e)) => Err(Error::io(e, &self.path)),
-            None => Ok(None),
+            Err(e) => Err(Error::io(e, &self.path)),
         }
     }
 
