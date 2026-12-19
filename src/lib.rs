@@ -1464,6 +1464,9 @@ const PIPELINE_DEPTH: usize = 2;
 /// burnt for nothing. Jobs of up to 64 reads cut that churn; the `2n / threads`
 /// bound keeps at least about `threads / 2` jobs per batch (three batches are in
 /// flight) so a larger pool still has work for every thread.
+/// Solo reads whose seed chains run interleaved in one call (see `align_reads_solo`).
+const SOLO_SEED_READS: usize = 8;
+
 fn par_min_len(n: usize) -> usize {
     (2 * n / rayon::current_num_threads()).clamp(1, 64)
 }
@@ -2970,7 +2973,7 @@ fn align_reads_solo<W: AlignmentWriter + ?Sized>(
     sj_stats: &std::sync::Arc<crate::junction::SpliceJunctionStats>,
     solo_ctx: &std::sync::Arc<crate::solo::SoloContext>,
 ) -> anyhow::Result<()> {
-    use crate::align::read_align::align_read;
+    use crate::align::read_align::align_read_seeded;
     use crate::io::fastq::clip_read;
     use crate::io::sam::{BufferedSamRecords, SamWriter};
     use rayon::prelude::*;
@@ -3043,167 +3046,247 @@ fn align_reads_solo<W: AlignmentWriter + ?Sized>(
                     } else {
                         Vec::new()
                     };
+                    // Seed SOLO_SEED_READS consecutive reads together, so their seed
+                    // chains interleave and more genome loads are in flight per yield
+                    // round; jobs keep their size in reads (min_len scaled down).
                     let mut out: BatchOut<SoloReadProduct> = batch
-                        .par_iter()
-                        .with_min_len(par_min_len(batch.len()))
+                        .par_chunks(SOLO_SEED_READS)
+                        .with_min_len(par_min_len(batch.len()).div_ceil(SOLO_SEED_READS))
                         .enumerate()
-                        .map(|(read_idx, sread)| {
-                            let index = Arc::clone(index);
-                            let stats = Arc::clone(&stats);
-                            let sj_stats = Arc::clone(&sj_stats);
-                            let solo = Arc::clone(&solo);
-
-                            let read = &sread.cdna;
-                            // --outSAMreadID Number: numeric output QNAME (1-based input order).
-                            let out_read_name =
-                                output_read_name(params, base + read_idx as u64, &read.name);
+                        .flat_map_iter(|(chunk_idx, chunk)| {
+                            let base_idx = chunk_idx * SOLO_SEED_READS;
                             // Clip amounts against the original read; the clipped bases
                             // are soft-clipped in the output (STARsolo convention).
                             // CellRanger4 follows STAR's `ClipMate::clip` order: fixed
                             // 5' bases, TSO, then fixed 3' bases and the poly-A tail.
-                            let (total_clip5p, total_clip3p) = if cr4_clip {
-                                crate::clip::clip_mate_cr4(
-                                    &read.sequence,
-                                    &cr4_params,
-                                    cr4_tso[read_idx],
-                                )
-                            } else {
-                                (clip5p, clip3p)
-                            };
-                            let (clipped_seq, clipped_qual) = clip_read(
-                                &read.sequence,
-                                &read.quality,
-                                total_clip5p,
-                                total_clip3p,
-                            );
-                            let mut buffer = BufferedSamRecords::new(params.out_sam_attributes);
-                            stats.record_read_bases(clipped_seq.len() as u64);
-                            solo.record_qualities(sread.barcode_q30, &[&clipped_qual]);
-
-                            if clipped_seq.is_empty() {
-                                stats.record_alignment(0, max_multimaps);
-                                stats.record_unmapped_reason(crate::stats::UnmappedReason::Other);
-                                // No alignment → barcode still counts toward stats (unmapped → no gene).
-                                let outcome = solo.process_read(
-                                    &[],
-                                    0,
-                                    sread.barcode.as_ref().map_err(|m| *m),
-                                    &[],
-                                );
-                                return Ok(SoloReadProduct::new(buffer, outcome));
-                            }
-
-                            let (transcripts, _chimeric, n_for_mapq, unmapped_reason, best_tr) =
-                                align_read(&clipped_seq, &read.name, &index, params)?;
-
-                            record_single_stats(
-                                &stats,
-                                &transcripts,
-                                n_for_mapq,
-                                unmapped_reason,
-                                max_multimaps,
-                            );
-
-                            let is_unique = transcripts.len() == 1;
-                            record_read_junctions(&transcripts, &index, &sj_stats, is_unique);
-
-                            // SJ feature: the junctions crossed by a uniquely-mapped read
-                            // (absolute intron coords), mapped to SJ.out.tab rows at output.
-                            let junctions: Vec<(u64, u64)> =
-                                if solo.sj_enabled && is_unique && transcripts[0].n_junction > 0 {
-                                    extract_junction_keys(&transcripts[0], &index)
-                                        .into_iter()
-                                        .map(|k| (k.intron_start, k.intron_end))
-                                        .collect()
-                                } else {
-                                    Vec::new()
-                                };
-
-                            // Solo quantification (CB match + UMI check + gene
-                            // assignment).
-                            let (mut outcome, cb_corrected) = if solo_rules.tag_out_only {
-                                solo_tag_out(&solo, &sread.barcode)
-                            } else {
-                                (
-                                    solo.process_read(
-                                        &transcripts,
-                                        transcripts.len(),
-                                        sread.barcode.as_ref().map_err(|m| *m),
-                                        &junctions,
-                                    ),
-                                    None,
-                                )
-                            };
-                            // CB/UB: tie this read's count records to its input
-                            // index so collapsing can fill STAR's readInfo.
-                            let read_index = (base + read_idx as u64) as u32;
-                            if solo_rules.track_read_info {
-                                outcome.set_read_index(read_index);
-                            }
-
-                            // Build SAM records for the cDNA alignment.
-                            rules.build_records(
-                                &mut buffer,
-                                transcripts.is_empty(),
-                                transcripts.len() <= max_multimaps,
-                                |buffer| {
-                                    buffer.push(SamWriter::build_unmapped_record(
-                                        &out_read_name,
-                                        &clipped_seq,
-                                        &clipped_qual,
-                                        params,
-                                        unmapped_reason
-                                            .unwrap_or(crate::stats::UnmappedReason::Other),
-                                        best_tr,
-                                    )?);
-                                    Ok(())
-                                },
-                                |buffer| {
-                                    // Soft-clip ALL trimmed bases (CR4 TSO/polyA + fixed
-                                    // clip5p/clip3p) against the original read, matching
-                                    // STARsolo (e.g. 60M30S). Inert at default 10x.
-                                    let mut records = SamWriter::build_alignment_records(
-                                        &out_read_name,
+                            let clips: Vec<_> = chunk
+                                .iter()
+                                .enumerate()
+                                .map(|(j, sread)| {
+                                    let read = &sread.cdna;
+                                    let (total_clip5p, total_clip3p) = if cr4_clip {
+                                        crate::clip::clip_mate_cr4(
+                                            &read.sequence,
+                                            &cr4_params,
+                                            cr4_tso[base_idx + j],
+                                        )
+                                    } else {
+                                        (clip5p, clip3p)
+                                    };
+                                    let (clipped_seq, clipped_qual) = clip_read(
                                         &read.sequence,
                                         &read.quality,
                                         total_clip5p,
                                         total_clip3p,
-                                        &transcripts,
-                                        &index.genome,
-                                        params,
-                                        n_for_mapq,
-                                    )?;
-                                    if solo_rules
-                                        .tags
-                                        .intersects(crate::params::SamAttributes::SOLO_GENE_TAGS)
-                                    {
-                                        add_gene_tags_in_output_order(
-                                            &mut records,
-                                            solo.gene_tag_values(&transcripts),
-                                            |i| transcripts[i].output_rank,
-                                            1,
-                                            solo_rules.tags,
-                                        );
-                                    }
-                                    for record in records {
-                                        buffer.push(record);
-                                    }
-                                    Ok(())
-                                },
-                            )?;
-
-                            add_solo_read_tags(
-                                &mut buffer,
+                                    );
+                                    (total_clip5p, total_clip3p, clipped_seq, clipped_qual)
+                                })
+                                .collect();
+                            // Each read is its own fragment, seeded exactly as `align_read` would.
+                            let frags: Vec<(&[u8], usize, &str, usize)> = chunk
+                                .iter()
+                                .zip(&clips)
+                                .map(|(sread, c)| {
+                                    let name = sread.cdna.name.as_str();
+                                    let debug = !params.read_name_filter.is_empty()
+                                        && name == params.read_name_filter;
+                                    (c.2.as_slice(), 0, if debug { name } else { "" }, c.2.len())
+                                })
+                                .collect();
+                            let seeds = crate::align::seed::Seed::find_seeds_frags(
+                                &frags,
+                                index,
+                                params.seed_map_min,
                                 params,
-                                &solo_rules,
-                                sread.barcode.as_ref().ok(),
-                                sread.barcode_read.as_ref(),
-                                outcome.barcode.take(),
-                                cb_corrected,
-                                read_index,
                             );
+                            chunk
+                                .iter()
+                                .zip(clips)
+                                .zip(seeds)
+                                .enumerate()
+                                .map(
+                                    |(
+                                        j,
+                                        (
+                                            (
+                                                sread,
+                                                (
+                                                    total_clip5p,
+                                                    total_clip3p,
+                                                    clipped_seq,
+                                                    clipped_qual,
+                                                ),
+                                            ),
+                                            seeds,
+                                        ),
+                                    )| {
+                                        let read_idx = base_idx + j;
+                                        let index = Arc::clone(index);
+                                        let stats = Arc::clone(&stats);
+                                        let sj_stats = Arc::clone(&sj_stats);
+                                        let solo = Arc::clone(&solo);
 
-                            Ok(SoloReadProduct::new(buffer, outcome))
+                                        let read = &sread.cdna;
+                                        // --outSAMreadID Number: numeric output QNAME (1-based input order).
+                                        let out_read_name = output_read_name(
+                                            params,
+                                            base + read_idx as u64,
+                                            &read.name,
+                                        );
+                                        let mut buffer =
+                                            BufferedSamRecords::new(params.out_sam_attributes);
+                                        stats.record_read_bases(clipped_seq.len() as u64);
+                                        solo.record_qualities(sread.barcode_q30, &[&clipped_qual]);
+
+                                        if clipped_seq.is_empty() {
+                                            stats.record_alignment(0, max_multimaps);
+                                            stats.record_unmapped_reason(
+                                                crate::stats::UnmappedReason::Other,
+                                            );
+                                            // No alignment → barcode still counts toward stats (unmapped → no gene).
+                                            let outcome = solo.process_read(
+                                                &[],
+                                                0,
+                                                sread.barcode.as_ref().map_err(|m| *m),
+                                                &[],
+                                            );
+                                            return Ok(SoloReadProduct::new(buffer, outcome));
+                                        }
+
+                                        let (
+                                            transcripts,
+                                            _chimeric,
+                                            n_for_mapq,
+                                            unmapped_reason,
+                                            best_tr,
+                                        ) = align_read_seeded(
+                                            &clipped_seq,
+                                            &read.name,
+                                            &index,
+                                            params,
+                                            seeds?,
+                                        )?;
+
+                                        record_single_stats(
+                                            &stats,
+                                            &transcripts,
+                                            n_for_mapq,
+                                            unmapped_reason,
+                                            max_multimaps,
+                                        );
+
+                                        let is_unique = transcripts.len() == 1;
+                                        record_read_junctions(
+                                            &transcripts,
+                                            &index,
+                                            &sj_stats,
+                                            is_unique,
+                                        );
+
+                                        // SJ feature: the junctions crossed by a uniquely-mapped read
+                                        // (absolute intron coords), mapped to SJ.out.tab rows at output.
+                                        let junctions: Vec<(u64, u64)> = if solo.sj_enabled
+                                            && is_unique
+                                            && transcripts[0].n_junction > 0
+                                        {
+                                            extract_junction_keys(&transcripts[0], &index)
+                                                .into_iter()
+                                                .map(|k| (k.intron_start, k.intron_end))
+                                                .collect()
+                                        } else {
+                                            Vec::new()
+                                        };
+
+                                        // Solo quantification (CB match + UMI check + gene
+                                        // assignment).
+                                        let (mut outcome, cb_corrected) = if solo_rules.tag_out_only
+                                        {
+                                            solo_tag_out(&solo, &sread.barcode)
+                                        } else {
+                                            (
+                                                solo.process_read(
+                                                    &transcripts,
+                                                    transcripts.len(),
+                                                    sread.barcode.as_ref().map_err(|m| *m),
+                                                    &junctions,
+                                                ),
+                                                None,
+                                            )
+                                        };
+                                        // CB/UB: tie this read's count records to its input
+                                        // index so collapsing can fill STAR's readInfo.
+                                        let read_index = (base + read_idx as u64) as u32;
+                                        if solo_rules.track_read_info {
+                                            outcome.set_read_index(read_index);
+                                        }
+
+                                        // Build SAM records for the cDNA alignment.
+                                        rules.build_records(
+                                            &mut buffer,
+                                            transcripts.is_empty(),
+                                            transcripts.len() <= max_multimaps,
+                                            |buffer| {
+                                                buffer.push(SamWriter::build_unmapped_record(
+                                                    &out_read_name,
+                                                    &clipped_seq,
+                                                    &clipped_qual,
+                                                    params,
+                                                    unmapped_reason.unwrap_or(
+                                                        crate::stats::UnmappedReason::Other,
+                                                    ),
+                                                    best_tr,
+                                                )?);
+                                                Ok(())
+                                            },
+                                            |buffer| {
+                                                // Soft-clip ALL trimmed bases (CR4 TSO/polyA + fixed
+                                                // clip5p/clip3p) against the original read, matching
+                                                // STARsolo (e.g. 60M30S). Inert at default 10x.
+                                                let mut records =
+                                                    SamWriter::build_alignment_records(
+                                                        &out_read_name,
+                                                        &read.sequence,
+                                                        &read.quality,
+                                                        total_clip5p,
+                                                        total_clip3p,
+                                                        &transcripts,
+                                                        &index.genome,
+                                                        params,
+                                                        n_for_mapq,
+                                                    )?;
+                                                if solo_rules.tags.intersects(
+                                                    crate::params::SamAttributes::SOLO_GENE_TAGS,
+                                                ) {
+                                                    add_gene_tags_in_output_order(
+                                                        &mut records,
+                                                        solo.gene_tag_values(&transcripts),
+                                                        |i| transcripts[i].output_rank,
+                                                        1,
+                                                        solo_rules.tags,
+                                                    );
+                                                }
+                                                for record in records {
+                                                    buffer.push(record);
+                                                }
+                                                Ok(())
+                                            },
+                                        )?;
+
+                                        add_solo_read_tags(
+                                            &mut buffer,
+                                            params,
+                                            &solo_rules,
+                                            sread.barcode.as_ref().ok(),
+                                            sread.barcode_read.as_ref(),
+                                            outcome.barcode.take(),
+                                            cb_corrected,
+                                            read_index,
+                                        );
+
+                                        Ok(SoloReadProduct::new(buffer, outcome))
+                                    },
+                                )
+                                .collect::<Vec<_>>()
                         })
                         .collect();
                     for (i, res) in out.iter_mut().enumerate() {

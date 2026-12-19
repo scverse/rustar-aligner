@@ -279,7 +279,19 @@ pub fn align_read(
     index: &GenomeIndex,
     params: &Parameters,
 ) -> Result<AlignReadResult, Error> {
-    align_read_inner(read_seq, read_name, index, params, true)
+    align_read_inner(read_seq, read_name, index, params, true, None)
+}
+
+/// [`align_read`] on seeds already found for this read (by a batched
+/// [`Seed::find_seeds_frags`] over several reads, as `find_seeds` would).
+pub fn align_read_seeded(
+    read_seq: &[u8],
+    read_name: &str,
+    index: &GenomeIndex,
+    params: &Parameters,
+    seeds: Vec<Seed>,
+) -> Result<AlignReadResult, Error> {
+    align_read_inner(read_seq, read_name, index, params, true, Some(seeds))
 }
 
 /// `align_read` with or without STAR's `mappedFilter`. The `--peOverlapNbasesMin`
@@ -292,18 +304,21 @@ fn align_read_inner(
     index: &GenomeIndex,
     params: &Parameters,
     mapped_filter: bool,
+    seeds: Option<Vec<Seed>>,
 ) -> Result<AlignReadResult, Error> {
     let debug_read = !params.read_name_filter.is_empty() && read_name == params.read_name_filter;
 
     // Step 1: Find seeds (seedMapMin from params)
-    let min_seed_length = params.seed_map_min;
-    let seeds = Seed::find_seeds(
-        read_seq,
-        index,
-        min_seed_length,
-        params,
-        if debug_read { read_name } else { "" },
-    )?;
+    let seeds = match seeds {
+        Some(seeds) => seeds,
+        None => Seed::find_seeds(
+            read_seq,
+            index,
+            params.seed_map_min,
+            params,
+            if debug_read { read_name } else { "" },
+        )?,
+    };
 
     if debug_read {
         let total_positions: usize = seeds.iter().map(|s| s.sa_end - s.sa_start).sum();
@@ -773,14 +788,14 @@ pub fn align_paired_read(
     // bases or fewer got an extra start that STAR never makes.
     let mut mates = Seed::find_seeds_frags(
         &[
-            (&combined_read[..len1], 0, debug_name),
+            (&combined_read[..len1], 0, debug_name, combined_len),
             (
                 &combined_read[len1 + 1..],
                 len1 + 1,
                 if debug_pe { debug_name } else { "" },
+                combined_len,
             ),
         ],
-        combined_len,
         index,
         params.seed_map_min,
         params,
@@ -1123,7 +1138,7 @@ pub fn align_paired_read(
             merge_params.out_filter_mismatch_nmax = scorer.n_mm_max;
             merge_params.out_filter_mismatch_nover_read_lmax = 1.0;
             let (merged_transcripts, _merged_chim, _n_mapq, _unmapped, _best) =
-                align_read_inner(&merge.merged, read_name, index, &merge_params, false)?;
+                align_read_inner(&merge.merged, read_name, index, &merge_params, false, None)?;
             let mut converted: Vec<PairedAlignmentResult> = Vec::new();
             for t in &merged_transcripts {
                 let Some((m1, m2)) = crate::align::pe_overlap::convert_merged_transcript_to_pe(
