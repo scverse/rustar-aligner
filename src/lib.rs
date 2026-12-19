@@ -2554,6 +2554,10 @@ fn align_reads_single_end<W: AlignmentWriter + ?Sized>(
     // Shared, 'static parameters for the per-batch aligner tasks spawned below.
     let params_arc = Arc::new(params.clone());
     let wasp_ctx = load_wasp_context(params, index)?;
+    // With TranscriptomeSAM the writer thread sets the pace and finished batches
+    // queue behind it: coarser jobs (half as many) let idle workers sleep instead
+    // of spinning, at the same wall time.
+    let job_shift = u32::from(tr_writer.is_some());
 
     let process = {
         let index = Arc::clone(index);
@@ -2582,7 +2586,7 @@ fn align_reads_single_end<W: AlignmentWriter + ?Sized>(
             };
             let mut out: BatchOut<AlignmentBatchResults> = batch
                 .par_iter()
-                .with_min_len(par_min_len(batch.len()))
+                .with_min_len(par_min_len(batch.len()) << job_shift)
                 .enumerate()
                 .map(|(read_idx, read)| {
                     // --outSAMreadID Number: replace the output QNAME with the
@@ -3701,6 +3705,10 @@ fn align_reads_paired_end<W: AlignmentWriter + ?Sized>(
     // Shared, 'static parameters for the per-batch aligner tasks spawned below.
     let params_arc = Arc::new(params.clone());
     let wasp_ctx = load_wasp_context(params, index)?;
+    // With TranscriptomeSAM the writer thread sets the pace and finished batches
+    // queue behind it: coarser jobs (half as many) let idle workers sleep instead
+    // of spinning, at the same wall time.
+    let job_shift = u32::from(tr_writer.is_some());
 
     let process = {
         let index = Arc::clone(index);
@@ -3722,7 +3730,7 @@ fn align_reads_paired_end<W: AlignmentWriter + ?Sized>(
             let clip_params_m2 = crate::clip::clip_params_from(params, 1);
             let mut out: BatchOut<AlignmentBatchResults> = batch
                 .par_chunks(PE_SEED_PAIRS)
-                .with_min_len(par_min_len(batch.len()).div_ceil(PE_SEED_PAIRS))
+                .with_min_len((par_min_len(batch.len()) << job_shift).div_ceil(PE_SEED_PAIRS))
                 .enumerate()
                 .flat_map_iter(|(chunk_idx, chunk)| {
                     let clipped: Vec<_> = chunk
