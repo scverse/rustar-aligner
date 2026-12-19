@@ -332,12 +332,18 @@ impl FastqReader {
 
                 let name = self.read_name(record.name())?;
                 self.check_not_empty(record.sequence(), &name)?;
-                let sequence = record.sequence().iter().map(|&b| encode_base(b)).collect();
-                let raw_letters = record
+                // One pass: encode each base and OR in RAW_LETTER for any byte outside "ACGTN".
+                let mut flags = 0u8;
+                let sequence = record
                     .sequence()
                     .iter()
-                    .any(|b| !b"ACGTN".contains(b))
-                    .then(|| record.sequence().to_vec());
+                    .map(|&b| {
+                        let e = BASE_TABLE[b as usize];
+                        flags |= e;
+                        e & BASE_CODE_MASK
+                    })
+                    .collect();
+                let raw_letters = (flags & RAW_LETTER != 0).then(|| record.sequence().to_vec());
 
                 let quality = if self.qual_shift == 0 {
                     record.quality_scores().to_vec()
@@ -646,14 +652,36 @@ pub fn strip_mate_suffix(name: &str) -> String {
 /// # Returns
 /// Encoded base: 0=A, 1=C, 2=G, 3=T, 4=N (or any ambiguous base)
 pub fn encode_base(base: u8) -> u8 {
-    match base.to_ascii_uppercase() {
-        b'A' => 0,
-        b'C' => 1,
-        b'G' => 2,
-        b'T' => 3,
-        _ => 4, // N or any ambiguous base (R, Y, S, W, K, M, etc.)
-    }
+    BASE_TABLE[base as usize] & BASE_CODE_MASK
 }
+
+const BASE_CODE_MASK: u8 = 0b0111;
+/// Set in `BASE_TABLE` for every byte other than uppercase `ACGTN`.
+const RAW_LETTER: u8 = 0b1000;
+
+/// Per byte: its nucleotide code (0=A, 1=C, 2=G, 3=T, 4=N or any ambiguous base,
+/// case-insensitive) in the low bits, plus `RAW_LETTER`.
+const BASE_TABLE: [u8; 256] = {
+    let mut t = [4 | RAW_LETTER; 256];
+    let mut i = 0;
+    while i < 256 {
+        let code = match (i as u8).to_ascii_uppercase() {
+            b'A' => 0,
+            b'C' => 1,
+            b'G' => 2,
+            b'T' => 3,
+            _ => 4, // N or any ambiguous base (R, Y, S, W, K, M, etc.)
+        };
+        let raw = if matches!(i as u8, b'A' | b'C' | b'G' | b'T' | b'N') {
+            0
+        } else {
+            RAW_LETTER
+        };
+        t[i] = code | raw;
+        i += 1;
+    }
+    t
+};
 
 /// Decode genome encoding to ASCII base character
 ///
@@ -747,6 +775,22 @@ mod tests {
     use super::*;
     use std::io::Write;
     use tempfile::NamedTempFile;
+
+    #[test]
+    fn base_table_matches_match_and_raw_scan() {
+        for b in 0..=255u8 {
+            let code = match b.to_ascii_uppercase() {
+                b'A' => 0,
+                b'C' => 1,
+                b'G' => 2,
+                b'T' => 3,
+                _ => 4,
+            };
+            assert_eq!(encode_base(b), code, "byte {b}");
+            let raw = BASE_TABLE[b as usize] & RAW_LETTER != 0;
+            assert_eq!(raw, !b"ACGTN".contains(&b), "byte {b}");
+        }
+    }
 
     #[test]
     fn test_encode_base() {
