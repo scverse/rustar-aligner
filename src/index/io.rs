@@ -84,7 +84,8 @@ impl GenomeIndex {
             Some(TranscriptomeIndex::from_mapping_gtf(
                 params, gtf_path, &genome,
             )?)
-        } else if genome_dir.join("transcriptInfo.tab").exists() {
+        } else if params.needs_transcript_models() && genome_dir.join("transcriptInfo.tab").exists()
+        {
             log::info!(
                 "Loading transcriptome index files from {}",
                 genome_dir.display()

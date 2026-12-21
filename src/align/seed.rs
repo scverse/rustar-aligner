@@ -94,100 +94,133 @@ impl Seed {
         params: &Parameters,
         debug_name: &str,
     ) -> Result<Vec<Seed>, Error> {
-        let mut seeds = Vec::new();
-        let read_len = read_seq.len();
+        Self::find_seeds_frags(
+            &[(read_seq, frag_offset, debug_name, lread)],
+            index,
+            min_seed_length,
+            params,
+        )
+        .pop()
+        .unwrap()
+    }
 
+    /// [`Self::find_seeds_at`] for several fragments at once (the two mates
+    /// of a pair, or several single-end reads), each `(seq, frag_offset,
+    /// debug_name, lread)`: every fragment's seed chains run interleaved, so
+    /// their cache misses overlap. Each fragment's seeds are stored, sorted and
+    /// checked exactly as a call of its own would; results are in `frags` order.
+    pub fn find_seeds_frags(
+        frags: &[(&[u8], usize, &str, usize)],
+        index: &GenomeIndex,
+        min_seed_length: usize,
+        params: &Parameters,
+    ) -> Vec<Result<Vec<Seed>, Error>> {
         // STAR uses the SAME sparse chain-based loop for both L→R and R→L directions.
         // For each direction: Nstart evenly-spaced starting positions, each advancing by
         // MMP length (Lmapped). Chains continue until only seedMapMin (5) bases remain.
         // This matches STAR's ReadAlign_mapOneRead.cpp: for(iDir=0;iDir<2;iDir++)
         //   for(istart=0;istart<Nstart;istart++)
         //     while(istart*Lstart + Lmapped + seedMapMin < readLen) { ... Lmapped += L; }
-
-        // STAR splits the read on `N` before seeding and searches each good
-        // piece independently (`ReadAlign_mapOneRead.cpp:17,43`), so no seed can
-        // span a run of `N`. A read with no run of at least `seedSplitMin` ACGT
-        // bases produces no pieces and is not seeded at all.
-        let pieces = quality_split(read_seq, params.seed_split_min);
-        if pieces.is_empty() {
-            return Ok(seeds);
+        struct Plan {
+            pieces: Vec<(usize, usize)>,
+            rc_read: Vec<u8>,
+            rc_pieces: Vec<(usize, usize)>,
+            flags: DirFlags,
         }
-
-        let mut flag_dir_map = vec![true; pieces.len()];
-
-        // Search L→R (forward direction on read): sparse chain search
-        search_direction_sparse(
-            read_seq,
-            read_len,
-            &pieces,
-            index,
-            min_seed_length,
-            params,
-            false,
-            debug_name,
-            frag_offset,
-            lread,
-            &mut flag_dir_map,
-            &mut seeds,
-        );
-
-        // Search R→L (reverse direction on read): sparse chain search on RC read.
-        // The RC read carries the same good pieces mirrored end-for-end, which
-        // is how STAR's `iDir==1` walks each piece from its right edge
-        // (`Shift = splitR[0] + splitR[1] - istart*Lstart - 1 - Lmapped`).
-        let rc_read = reverse_complement_read(read_seq);
-        let rc_pieces: Vec<(usize, usize)> = pieces
+        let plans: Vec<Plan> = frags
             .iter()
-            .rev()
-            .map(|&(start, len)| (read_len - start - len, len))
+            .map(|&(read_seq, _, _, _)| {
+                let read_len = read_seq.len();
+                // STAR splits the read on `N` before seeding and searches each good
+                // piece independently (`ReadAlign_mapOneRead.cpp:17,43`), so no seed can
+                // span a run of `N`. A read with no run of at least `seedSplitMin` ACGT
+                // bases produces no pieces and is not seeded at all.
+                let pieces = quality_split(read_seq, params.seed_split_min);
+                // Search R→L on the RC read: it carries the same good pieces mirrored
+                // end-for-end, which is how STAR's `iDir==1` walks each piece from its
+                // right edge (`Shift = splitR[0] + splitR[1] - istart*Lstart - 1 - Lmapped`).
+                let rc_pieces = pieces
+                    .iter()
+                    .rev()
+                    .map(|&(start, len)| (read_len - start - len, len))
+                    .collect();
+                Plan {
+                    flags: DirFlags::new(pieces.len(), false),
+                    rc_read: if pieces.is_empty() {
+                        Vec::new()
+                    } else {
+                        reverse_complement_read(read_seq)
+                    },
+                    pieces,
+                    rc_pieces,
+                }
+            })
             .collect();
-        search_direction_sparse(
-            &rc_read,
-            read_len,
-            &rc_pieces,
-            index,
-            min_seed_length,
-            params,
-            true,
-            debug_name,
-            frag_offset,
-            lread,
-            &mut flag_dir_map,
-            &mut seeds,
-        );
 
-        // STAR's storeAligns keeps the seed array `PC[]` sorted by rStart, with
-        // longer seeds ordered before shorter ones at the same rStart, and drops
-        // exact (rStart, Length) duplicates **regardless of search direction**
-        // (`ReadAlign_storeAligns.cpp`, OPTIM_STOREaligns_SIMPLE). rustar-aligner
-        // previously kept `search_rc` in the dedup key (so a forward seed and its
-        // reverse-search twin were both retained) and left the array in
-        // "all L→R, then all R→L" order. That made window-creation order in
-        // `cluster_seeds` diverge from STAR's, perturbing the earliest-window
-        // primary tie-break and the seed chain chosen through repeats.
-        //
-        // Match STAR: sort by (rStart asc, Length desc) — a *stable* sort so that
-        // among equal (rStart, Length) the earliest-found seed (forward, since
-        // L→R is collected first) is kept — then dedup direction-agnostically.
-        seeds.sort_by(|a, b| {
-            a.read_pos
-                .cmp(&b.read_pos)
-                .then_with(|| b.length.cmp(&a.length))
-        });
+        // Every fragment's chains, L→R then R→L per fragment (STAR's storage
+        // order), tagged with their fragment.
+        let mut chains = Vec::new();
+        let mut owner = Vec::new();
+        for (f, (&(read_seq, frag_offset, debug_name, lread), plan)) in
+            frags.iter().zip(&plans).enumerate()
         {
-            // STAR storeAligns dedup: drop exact (rStart, Length) duplicates
-            // regardless of search direction (main #5 / #112 — direction-agnostic
-            // key). Integer-keyed via FxHash + pre-sized for speed (PR #90 perf:
-            // default SipHash + growth-rehash showed up in profiling).
-            let mut seen: rustc_hash::FxHashSet<(usize, usize)> =
-                rustc_hash::FxHashSet::with_capacity_and_hasher(
-                    seeds.len(),
-                    rustc_hash::FxBuildHasher,
+            let read_len = read_seq.len();
+            for (seq, pieces, is_rc) in [
+                (read_seq, &plan.pieces, false),
+                (plan.rc_read.as_slice(), &plan.rc_pieces, true),
+            ] {
+                let c = direction_chains(
+                    seq,
+                    read_len,
+                    pieces,
+                    index,
+                    min_seed_length,
+                    params,
+                    is_rc,
+                    debug_name,
+                    frag_offset,
+                    lread,
+                    &plan.flags,
                 );
-            seeds.retain(|s| seen.insert((s.read_pos, s.length)));
+                owner.extend(std::iter::repeat_n(f, c.len()));
+                chains.extend(c);
+            }
         }
-        check_seed_per_read(seeds.len(), params)?;
-        Ok(seeds)
+        let mut per_frag: Vec<Vec<Seed>> = frags.iter().map(|_| Vec::new()).collect();
+        for (f, s) in owner.into_iter().zip(run_interleaved(chains)) {
+            per_frag[f].extend(s);
+        }
+
+        per_frag
+            .into_iter()
+            .map(|mut seeds| {
+                // STAR's storeAligns keeps the seed array `PC[]` sorted by rStart, with
+                // longer seeds ordered before shorter ones at the same rStart, and drops
+                // exact (rStart, Length) duplicates **regardless of search direction**
+                // (`ReadAlign_storeAligns.cpp`, OPTIM_STOREaligns_SIMPLE). rustar-aligner
+                // previously kept `search_rc` in the dedup key (so a forward seed and its
+                // reverse-search twin were both retained) and left the array in
+                // "all L→R, then all R→L" order. That made window-creation order in
+                // `cluster_seeds` diverge from STAR's, perturbing the earliest-window
+                // primary tie-break and the seed chain chosen through repeats.
+                //
+                // Match STAR: sort by (rStart asc, Length desc) — a *stable* sort so that
+                // among equal (rStart, Length) the earliest-found seed (forward, since
+                // L→R is collected first) is kept — then dedup direction-agnostically.
+                seeds.sort_by(|a, b| {
+                    a.read_pos
+                        .cmp(&b.read_pos)
+                        .then_with(|| b.length.cmp(&a.length))
+                });
+                // STAR storeAligns dedup: drop exact (rStart, Length) duplicates
+                // regardless of search direction (main #5 / #112 — direction-agnostic
+                // key). The sort above makes equal keys adjacent, and dedup_by keeps
+                // the first of each run, the earliest-found seed.
+                seeds.dedup_by(|b, a| a.read_pos == b.read_pos && a.length == b.length);
+                check_seed_per_read(seeds.len(), params)?;
+                Ok(seeds)
+            })
+            .collect()
     }
 
     /// Iterate over genome positions for this seed without allocating.
@@ -280,31 +313,43 @@ struct MmpResult {
     advance: usize,
 }
 
-/// Search one direction using STAR's seedSearchNmax-based starting positions with Lmapped tracking.
-///
-/// Uses seedSearchNmax (= seedSearchStartLmax = 50 by default) evenly-spaced starting
-/// positions in [0, seedSearchStartLmax). From each start, does successive MMP searches
-/// forward, advancing past found seeds (Lmapped).
-///
-/// STAR's formula: iStart = seedSearchStartLmax * i / seedSearchNmax
-/// With default seedSearchNmax=seedSearchStartLmax=50: iStart = i → dense {0,1,...,49}.
-///
-/// Used for R→L direction (is_rc=true). L→R uses dense every-position search.
+/// STAR's per-piece `flagDirMap`, shared by the forward and reverse passes.
+/// `known[ip]` turns true once the forward pass's first start on piece `ip`
+/// has decided `map[ip]`, which the reverse pass's first start waits for.
+struct DirFlags {
+    map: Vec<std::cell::Cell<bool>>,
+    known: Vec<std::cell::Cell<bool>>,
+}
+
+impl DirFlags {
+    fn new(n_pieces: usize, known: bool) -> Self {
+        DirFlags {
+            map: (0..n_pieces).map(|_| std::cell::Cell::new(true)).collect(),
+            known: (0..n_pieces).map(|_| std::cell::Cell::new(known)).collect(),
+        }
+    }
+}
+
+/// The seed chains of one search direction (STAR `ReadAlign_mapOneRead.cpp`,
+/// one `iDir`): for each good piece, `Nstart` evenly spaced starts, each
+/// advancing by its MMP length (Lmapped) until only `seedMapMin` bases remain.
+/// Chains are independent, so they are returned unstarted for
+/// [`run_interleaved`]; concatenating their seeds in this order gives STAR's
+/// storage order.
 #[allow(clippy::too_many_arguments)]
-fn search_direction_sparse(
-    read_seq: &[u8],
+fn direction_chains<'a>(
+    read_seq: &'a [u8],
     original_read_len: usize,
-    pieces: &[(usize, usize)],
-    index: &GenomeIndex,
+    pieces: &'a [(usize, usize)],
+    index: &'a GenomeIndex,
     min_seed_length: usize,
-    params: &Parameters,
+    params: &'a Parameters,
     is_rc: bool,
-    debug_name: &str,
+    debug_name: &'a str,
     frag_offset: usize,
     lread: usize,
-    flag_dir_map: &mut [bool],
-    seeds: &mut Vec<Seed>,
-) {
+    flags: &'a DirFlags,
+) -> Vec<std::pin::Pin<Box<impl std::future::Future<Output = Vec<Seed>> + 'a>>> {
     let n_pieces = pieces.len();
 
     // STAR (ReadAlign_mapOneRead.cpp lines 41-42):
@@ -320,9 +365,9 @@ fn search_direction_sparse(
         params.seed_search_start_lmax
     };
 
+    let mut chains = Vec::new();
     // STAR's `for (uint ip=0; ip<Nsplit; ip++)` (`:43`). A read with no `N` has
-    // exactly one piece spanning it, so this reduces to the previous whole-read
-    // search.
+    // exactly one piece spanning it.
     for (ip_dir, &(piece_start, piece_len)) in pieces.iter().enumerate() {
         // `flagDirMap` is per piece (original piece order), shared by both
         // directions; the reverse pass walks the mirrored pieces.
@@ -345,85 +390,141 @@ fn search_direction_sparse(
         let piece_seq = &read_seq[..piece_end];
 
         for istart in 0..nstart {
-            // STAR (mapOneRead): `if (flagDirMap || istart>0)`: the first
-            // start in the reverse direction is skipped when the forward pass
-            // mapped the whole piece from its first base.
-            if is_rc && istart == 0 && !flag_dir_map[ip] {
-                continue;
-            }
             let start_pos = piece_start + (istart * lstart).min(piece_len);
-            let mut pos = start_pos;
-
-            // From this starting position, search forward with Lmapped tracking.
-            // Continue while remaining bases >= seedMapMin (STAR: istart*Lstart + Lmapped + seedMapMin < splitR[1][ip]).
-            // Chains advance until only seedMapMin (5) bases remain.
-            loop {
-                if pos >= piece_end {
-                    break;
+            // Boxed where it is made: the future is large, and only the
+            // pointer moves from here on.
+            chains.push(Box::pin(async move {
+                let mut seeds = Vec::new();
+                // STAR (mapOneRead): `if (flagDirMap || istart>0)`: the first
+                // start in the reverse direction is skipped when the forward pass
+                // mapped the whole piece from its first base.
+                if is_rc && istart == 0 {
+                    while !flags.known[ip].get() {
+                        Yield(false).await;
+                    }
+                    if !flags.map[ip].get() {
+                        return seeds;
+                    }
                 }
-                // Stop if remaining bases < seedMapMin (matches STAR's while condition:
-                // istart*Lstart + Lmapped + P.seedMapMin < splitR[1][ip]).
-                // STAR chains continue until only seedMapMin (5) bases remain, NOT
-                // seedSearchStartLmax (50). This allows chains to reach terminal small
-                // exons (e.g. 9M after intron) near the read end. Measured to the
-                // end of the piece, since that is where this chain must stop.
-                if piece_end - pos <= min_seed_length {
-                    break;
-                }
+                let mut pos = start_pos;
 
-                let result = find_seeds_sparse_sa(piece_seq, pos, piece_end - pos, index, params);
+                // From this starting position, search forward with Lmapped tracking.
+                // Continue while remaining bases >= seedMapMin (STAR: istart*Lstart + Lmapped + seedMapMin < splitR[1][ip]).
+                // Chains advance until only seedMapMin (5) bases remain.
+                loop {
+                    if pos >= piece_end {
+                        break;
+                    }
+                    // Stop if remaining bases < seedMapMin (matches STAR's while condition:
+                    // istart*Lstart + Lmapped + P.seedMapMin < splitR[1][ip]).
+                    // STAR chains continue until only seedMapMin (5) bases remain, NOT
+                    // seedSearchStartLmax (50). This allows chains to reach terminal small
+                    // exons (e.g. 9M after intron) near the read end. Measured to the
+                    // end of the piece, since that is where this chain must stop.
+                    if piece_end - pos <= min_seed_length {
+                        break;
+                    }
 
-                if !debug_name.is_empty() {
-                    let dir = if is_rc { "RC" } else { "FWD" };
-                    let seed_info = match result.seeds.first() {
-                        Some(s) => {
-                            format!("seed(len={} sa={}-{})", s.length, s.sa_start, s.sa_end)
+                    let result =
+                        find_seeds_sparse_sa(piece_seq, pos, piece_end - pos, index, params).await;
+
+                    if !debug_name.is_empty() {
+                        let dir = if is_rc { "RC" } else { "FWD" };
+                        let seed_info = match result.seeds.first() {
+                            Some(s) => {
+                                format!("seed(len={} sa={}-{})", s.length, s.sa_start, s.sa_end)
+                            }
+                            None => "no_seed".to_string(),
+                        };
+                        eprintln!(
+                            "[DEBUG-SEED {}] {} piece={}+{} istart={} pos={} advance={} {}",
+                            debug_name,
+                            dir,
+                            piece_start,
+                            piece_len,
+                            istart,
+                            pos,
+                            result.advance,
+                            seed_info
+                        );
+                    }
+
+                    for mut seed in result.seeds {
+                        // Apply seedSearchLmax cap
+                        if params.seed_search_lmax > 0 && seed.length > params.seed_search_lmax {
+                            seed.length = params.seed_search_lmax;
                         }
-                        None => "no_seed".to_string(),
-                    };
-                    eprintln!(
-                        "[DEBUG-SEED {}] {} piece={}+{} istart={} pos={} advance={} {}",
-                        debug_name,
-                        dir,
-                        piece_start,
-                        piece_len,
-                        istart,
-                        pos,
-                        result.advance,
-                        seed_info
-                    );
-                }
 
-                for mut seed in result.seeds {
-                    // Apply seedSearchLmax cap
-                    if params.seed_search_lmax > 0 && seed.length > params.seed_search_lmax {
-                        seed.length = params.seed_search_lmax;
+                        seed.search_rc = is_rc;
+
+                        // Convert RC read_pos back to original read coordinates
+                        if is_rc {
+                            seed.read_pos = original_read_len - seed.read_pos - seed.length;
+                        }
+
+                        seeds.push(seed);
                     }
 
-                    seed.search_rc = is_rc;
-
-                    // Convert RC read_pos back to original read coordinates
-                    if is_rc {
-                        seed.read_pos = original_read_len - seed.read_pos - seed.length;
+                    // STAR: `iDir==0 && istart==0 && Lmapped==0 && Shift+L == splitR[1][ip]`
+                    // (sic: Shift is the piece start, compared to the piece length).
+                    if !is_rc && istart == 0 && pos == start_pos {
+                        if frag_offset + piece_start + result.advance == piece_len {
+                            flags.map[ip].set(false);
+                        }
+                        flags.known[ip].set(true);
                     }
 
-                    seeds.push(seed);
+                    pos += result.advance; // Always advance by MMP length (matches STAR)
+                    // Remaining-length check at loop top: stop when < seedMapMin bases remain
                 }
-
-                // STAR: `iDir==0 && istart==0 && Lmapped==0 && Shift+L == splitR[1][ip]`
-                // (sic: Shift is the piece start, compared to the piece length).
-                if !is_rc
-                    && istart == 0
-                    && pos == piece_start
-                    && frag_offset + piece_start + result.advance == piece_len
-                {
-                    flag_dir_map[ip] = false;
+                if !is_rc && istart == 0 {
+                    flags.known[ip].set(true);
                 }
-
-                pos += result.advance; // Always advance by MMP length (matches STAR)
-                // Remaining-length check at loop top: stop when < seedMapMin bases remain
-            }
+                seeds
+            }));
         }
+    }
+    chains
+}
+
+/// One direction's chains run to completion, for tests that exercise a
+/// single direction in isolation.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn search_direction_sparse(
+    read_seq: &[u8],
+    original_read_len: usize,
+    pieces: &[(usize, usize)],
+    index: &GenomeIndex,
+    min_seed_length: usize,
+    params: &Parameters,
+    is_rc: bool,
+    debug_name: &str,
+    frag_offset: usize,
+    lread: usize,
+    flag_dir_map: &mut [bool],
+    seeds: &mut Vec<Seed>,
+) {
+    let flags = DirFlags::new(flag_dir_map.len(), true);
+    for (c, &f) in flags.map.iter().zip(flag_dir_map.iter()) {
+        c.set(f);
+    }
+    let chains = direction_chains(
+        read_seq,
+        original_read_len,
+        pieces,
+        index,
+        min_seed_length,
+        params,
+        is_rc,
+        debug_name,
+        frag_offset,
+        lread,
+        &flags,
+    );
+    seeds.extend(run_interleaved(chains).into_iter().flatten());
+    for (f, c) in flag_dir_map.iter_mut().zip(flags.map.iter()) {
+        *f = c.get();
     }
 }
 
@@ -442,7 +543,7 @@ struct SparseMmp {
 /// largest are stored, and the chain advances by that `maxLbest`.
 ///
 /// With a dense SA (`sparse_d == 1`) this is one plain `find_seed_at_position`.
-fn find_seeds_sparse_sa(
+async fn find_seeds_sparse_sa(
     read_seq: &[u8],
     pos: usize,
     piece_len: usize,
@@ -455,16 +556,19 @@ fn find_seeds_sparse_sa(
     let min_seed_length = 1;
     let sparse_d = index.sa_index.sparse_d.max(1) as usize;
     if sparse_d == 1 {
-        let r = find_seed_at_position(read_seq, pos, index, min_seed_length, false, params);
+        let r = find_seed_at_position(read_seq, pos, index, min_seed_length, false, params).await;
         return SparseMmp {
             seeds: r.seed.into_iter().collect(),
             advance: r.advance,
         };
     }
     let n_dist = piece_len.min(sparse_d);
-    let results: Vec<MmpResult> = (0..n_dist)
-        .map(|d| find_seed_at_position(read_seq, pos + d, index, min_seed_length, false, params))
-        .collect();
+    let mut results: Vec<MmpResult> = Vec::with_capacity(n_dist);
+    for d in 0..n_dist {
+        results.push(
+            find_seed_at_position(read_seq, pos + d, index, min_seed_length, false, params).await,
+        );
+    }
     let best = results
         .iter()
         .enumerate()
@@ -489,7 +593,7 @@ fn find_seeds_sparse_sa(
 /// tracking, even when no seed is stored. This matches STAR's behavior where
 /// `maxMappableLength2strands()` always returns the MMP length, and `Lmapped += L`
 /// always advances — regardless of whether the seed passes filters.
-fn find_seed_at_position(
+async fn find_seed_at_position(
     read_seq: &[u8],
     read_pos: usize,
     index: &GenomeIndex,
@@ -540,6 +644,9 @@ fn find_seed_at_position(
     // Starts at full k-mer level and progressively shortens until a present
     // entry is found. This lets us find seeds even when the full k-mer is
     // absent (e.g., short exon straddling a splice junction).
+    // The SAindex entry is a random load: let the other searches run meanwhile.
+    index.sa_index.prefetch(kmer_idx, actual_len as u32);
+    Yield(false).await;
     let n_sa = index.suffix_array.len();
     let result = index
         .sa_index
@@ -577,7 +684,7 @@ fn find_seed_at_position(
         // When bounds are tight (both from present SAindex entries), we can skip
         // comparing the first matched_level bases since all entries share that prefix.
         let l_initial = if bounds_tight { matched_level } else { 0 };
-        max_mappable_length(read_seq, read_pos, index, sa_start, sa_end, l_initial)
+        max_mappable_length(read_seq, read_pos, index, sa_start, sa_end, l_initial).await
     };
     let advance = match_length.max(1);
 
@@ -619,7 +726,7 @@ fn median_uint2(a: usize, b: usize) -> usize {
     a / 2 + b / 2 + usize::midpoint(a % 2, b % 2)
 }
 
-/// Compare read to genome at a specific SA position, starting from offset l_start.
+/// Compare read to genome at a decoded SA entry (`genome_pos`, `is_reverse`), starting from offset l_start.
 /// Returns (total_match_length, is_read_greater_at_mismatch).
 /// Ports STAR's compareSeqToGenome (SuffixArrayFuns.cpp).
 ///
@@ -629,12 +736,10 @@ fn compare_seq_to_genome(
     read_seq: &[u8],
     read_pos: usize,
     index: &GenomeIndex,
-    sa_idx: usize,
+    genome_pos: u64,
+    is_reverse: bool,
     l_start: usize,
 ) -> (usize, bool) {
-    let sa_entry = index.suffix_array.get(sa_idx);
-    let (genome_pos, is_reverse) = index.suffix_array.decode(sa_entry);
-
     let genome_start = if is_reverse {
         genome_pos as usize + index.genome.n_genome as usize
     } else {
@@ -708,12 +813,97 @@ fn compare_seq_to_genome(
     (match_len, false)
 }
 
+/// One SA-probe compare that lets the other in-flight searches run while the
+/// genome bytes its SA entry points to arrive (the SA entry itself was
+/// prefetched by the previous probe). The compare itself is [`compare_seq_to_genome`].
+async fn compare_async(
+    read_seq: &[u8],
+    read_pos: usize,
+    index: &GenomeIndex,
+    sa_idx: usize,
+    l_start: usize,
+) -> (usize, bool) {
+    let sa = &index.suffix_array;
+    let (pos, is_reverse) = sa.decode(sa.get(sa_idx));
+    prefetch_probe(read_seq, read_pos, index, pos, is_reverse, l_start);
+    Yield(false).await;
+    compare_seq_to_genome(read_seq, read_pos, index, pos, is_reverse, l_start)
+}
+
+/// Prefetch the genome bytes [`compare_seq_to_genome`] reads first for this probe.
+#[inline]
+fn prefetch_probe(
+    read_seq: &[u8],
+    read_pos: usize,
+    index: &GenomeIndex,
+    pos: u64,
+    is_reverse: bool,
+    l_start: usize,
+) {
+    let n = if is_reverse {
+        index.genome.n_genome as usize
+    } else {
+        0
+    };
+    let g = pos as usize + n + l_start;
+    if read_seq.len() - read_pos >= l_start + 16 {
+        // The forward compare loads a whole 16-byte chunk (simd_scan::find_stop).
+        index.genome.sequence.prefetch_chunk(g);
+    } else {
+        index.genome.sequence.prefetch(g);
+    }
+}
+
+/// Gives the turn to the next search once, then resumes.
+struct Yield(bool);
+
+impl std::future::Future for Yield {
+    type Output = ();
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        if self.0 {
+            std::task::Poll::Ready(())
+        } else {
+            self.0 = true;
+            std::task::Poll::Pending
+        }
+    }
+}
+
+/// Run independent seed searches round-robin on this thread, so one search's
+/// cache misses overlap the others' compares (no search waits on another,
+/// except the reverse pass's first start on its piece's `flagDirMap`).
+/// Results come back in the order of `futs`, whatever order they finish in.
+fn run_interleaved<F: std::future::Future>(mut futs: Vec<std::pin::Pin<Box<F>>>) -> Vec<F::Output> {
+    let mut out: Vec<Option<F::Output>> = futs.iter().map(|_| None).collect();
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    let mut live = futs.len();
+    while live > 0 {
+        for (f, o) in futs.iter_mut().zip(out.iter_mut()) {
+            if o.is_none()
+                && let std::task::Poll::Ready(v) = f.as_mut().poll(&mut cx)
+            {
+                *o = Some(v);
+                live -= 1;
+            }
+        }
+    }
+    out.into_iter().map(Option::unwrap).collect()
+}
+
+#[cfg(test)]
+fn block_on<F: std::future::Future>(f: F) -> F::Output {
+    run_interleaved(vec![Box::pin(f)]).pop().unwrap()
+}
+
 /// Find maximum mappable prefix length within SA range [sa_start, sa_end).
 /// Binary searches the range while extending match length, then narrows to
 /// all positions matching the maximum length.
 /// Returns (match_length, narrowed_sa_start, narrowed_sa_end_exclusive).
 /// Ports STAR's maxMappableLength (SuffixArrayFuns.cpp).
-fn max_mappable_length(
+async fn max_mappable_length(
     read_seq: &[u8],
     read_pos: usize,
     index: &GenomeIndex,
@@ -723,9 +913,19 @@ fn max_mappable_length(
 ) -> (usize, usize, usize) {
     let remaining = read_seq.len() - read_pos;
 
+    // The SA entries of the range ends (and of the first midpoint) are the
+    // next random loads: let the other searches run while they arrive.
+    let sa = &index.suffix_array;
+    sa.prefetch(sa_start);
+    if sa_start + 1 < sa_end {
+        sa.prefetch(sa_end - 1);
+        sa.prefetch(median_uint2(sa_start, sa_end - 1));
+    }
+    Yield(false).await;
+
     // Single element: just compare
     if sa_start + 1 >= sa_end {
-        let (l, _) = compare_seq_to_genome(read_seq, read_pos, index, sa_start, l_initial);
+        let (l, _) = compare_async(read_seq, read_pos, index, sa_start, l_initial).await;
         return (l, sa_start, sa_start + 1);
     }
 
@@ -733,8 +933,14 @@ fn max_mappable_length(
     let mut i1 = sa_start;
     let mut i2 = sa_end - 1;
 
-    let (mut l1, _) = compare_seq_to_genome(read_seq, read_pos, index, i1, l_initial);
-    let (mut l2, _) = compare_seq_to_genome(read_seq, read_pos, index, i2, l_initial);
+    // Both range ends are independent compares: one wait covers both lines.
+    let (p1, r1) = sa.decode(sa.get(i1));
+    let (p2, r2) = sa.decode(sa.get(i2));
+    prefetch_probe(read_seq, read_pos, index, p1, r1, l_initial);
+    prefetch_probe(read_seq, read_pos, index, p2, r2, l_initial);
+    Yield(false).await;
+    let (mut l1, _) = compare_seq_to_genome(read_seq, read_pos, index, p1, r1, l_initial);
+    let (mut l2, _) = compare_seq_to_genome(read_seq, read_pos, index, p2, r2, l_initial);
 
     let mut l = l1.min(l2);
     let mut l3 = l;
@@ -749,10 +955,8 @@ fn max_mappable_length(
     // Binary search within SA range
     while i1 + 1 < i2 {
         i3 = median_uint2(i1, i2);
-        // Prefetch the SA entries of the two possible next probes so their
-        // (random, mmap-backed) bytes arrive while the current probe's genome
-        // comparison runs. Whichever branch is taken below, its midpoint is one
-        // of these two. Hint only — does not change results.
+        // The SA entries of the two possible next probes: whichever branch is
+        // taken below, its midpoint is one of these.
         if i1 + 1 < i3 {
             index.suffix_array.prefetch(median_uint2(i1, i3));
         }
@@ -760,7 +964,7 @@ fn max_mappable_length(
             index.suffix_array.prefetch(median_uint2(i3, i2));
         }
         let comp3;
-        (l3, comp3) = compare_seq_to_genome(read_seq, read_pos, index, i3, l);
+        (l3, comp3) = compare_async(read_seq, read_pos, index, i3, l).await;
 
         if l3 == remaining {
             break; // Perfect match found
@@ -807,10 +1011,12 @@ fn max_mappable_length(
     // Find narrowed range using find_mult_range
     let narrowed_start = find_mult_range(
         read_seq, read_pos, index, remaining, i3, l3, i1, l1, i1a, l1a, i1b, l1b,
-    );
+    )
+    .await;
     let narrowed_end = find_mult_range(
         read_seq, read_pos, index, remaining, i3, l3, i2, l2, i2a, l2a, i2b, l2b,
-    );
+    )
+    .await;
 
     // Convert back to exclusive end
     (l3, narrowed_start, narrowed_end + 1)
@@ -829,7 +1035,7 @@ fn max_mappable_length(
 /// i1b tracks the boundary with L < L3 ("bad" side)
 /// Binary search narrows between them until adjacent.
 #[allow(clippy::too_many_arguments)]
-fn find_mult_range(
+async fn find_mult_range(
     read_seq: &[u8],
     read_pos: usize,
     index: &GenomeIndex,
@@ -872,7 +1078,12 @@ fn find_mult_range(
     // compareSeqToGenome is called with N=l3 (not remaining), matching STAR
     while (ib + 1 < ia) || (ia + 1 < ib) {
         let ic = median_uint2(ia, ib);
-        let (lc, _) = compare_seq_to_genome(read_seq, read_pos, index, ic, lb);
+        for (lo, hi) in [(ia.min(ic), ia.max(ic)), (ic.min(ib), ic.max(ib))] {
+            if lo + 1 < hi {
+                index.suffix_array.prefetch(median_uint2(lo, hi));
+            }
+        }
+        let (lc, _) = compare_async(read_seq, read_pos, index, ic, lb).await;
 
         if lc >= l3 {
             ia = ic;
@@ -1294,7 +1505,9 @@ mod tests {
         // Count how many seeds dense would produce (every position that has a match)
         let mut dense_count = 0;
         for read_pos in 0..read.len() {
-            let result = find_seed_at_position(&read, read_pos, &index, 4, false, &params);
+            let result = block_on(find_seed_at_position(
+                &read, read_pos, &index, 4, false, &params,
+            ));
             if result.seed.is_some() {
                 dense_count += 1;
             }
@@ -1302,7 +1515,9 @@ mod tests {
         // Also count R→L dense seeds
         let rc_read = reverse_complement_read(&read);
         for rc_pos in 0..rc_read.len() {
-            let result = find_seed_at_position(&rc_read, rc_pos, &index, 4, false, &params);
+            let result = block_on(find_seed_at_position(
+                &rc_read, rc_pos, &index, 4, false, &params,
+            ));
             if result.seed.is_some() {
                 dense_count += 1;
             }
@@ -1384,7 +1599,8 @@ mod tests {
                 let last = read.len() - 1;
                 read[last] = (read[last] + 1) % 4;
                 let want = brute_force_mmp(&read, 0, &index);
-                let got = find_seed_at_position(&read, 0, &index, 1, false, &params).advance;
+                let got =
+                    block_on(find_seed_at_position(&read, 0, &index, 1, false, &params)).advance;
                 assert_eq!(got, want, "read {start}+{len}");
                 checked += 1;
             }
@@ -1430,7 +1646,8 @@ mod tests {
                     let last = read.len() - 1;
                     read[last] = (read[last] + 1) % 4;
                     let want = brute_force_mmp(&read, 0, &index);
-                    let got = find_seed_at_position(&read, 0, &index, 1, false, &params).advance;
+                    let got = block_on(find_seed_at_position(&read, 0, &index, 1, false, &params))
+                        .advance;
                     assert_eq!(got, want, "genome {genome} read {start}+{len}");
                     checked += 1;
                 }
@@ -1516,7 +1733,7 @@ mod tests {
         let mut off_grid_short = 0;
         for start in 1000..1006 {
             let read = encode_sequence(&genome[start..start + 40]);
-            let r = find_seeds_sparse_sa(&read, 0, read.len(), &index, &params);
+            let r = block_on(find_seeds_sparse_sa(&read, 0, read.len(), &index, &params));
             assert_eq!(r.advance, 40, "start {start}");
             assert!(
                 r.seeds.iter().all(|s| s.read_pos + s.length == 40),
@@ -1527,7 +1744,7 @@ mod tests {
                     .collect::<Vec<_>>()
             );
             index.sa_index.sparse_d = 1;
-            if find_seeds_sparse_sa(&read, 0, read.len(), &index, &params).advance < 40 {
+            if block_on(find_seeds_sparse_sa(&read, 0, read.len(), &index, &params)).advance < 40 {
                 off_grid_short += 1;
             }
             index.sa_index.sparse_d = 3;

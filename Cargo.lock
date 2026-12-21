@@ -776,6 +776,7 @@ checksum = "3dbd47509acffd4a7e23fcc174a022fe172d3edbf63e177b84ab0bacd5e7f7aa"
 dependencies = [
  "noodles-bam",
  "noodles-bgzf",
+ "noodles-core",
  "noodles-fastq",
  "noodles-sam",
 ]

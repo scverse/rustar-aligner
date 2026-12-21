@@ -7,6 +7,61 @@ use crate::align::transcript::Transcript;
 use crate::junction::encode_motif;
 use noodles::sam::alignment::record::cigar;
 
+/// A `u64` counter bumped from many threads: one cache-line-padded shard per
+/// rayon worker (plus one for threads outside the pool), summed on read, so a
+/// worker's `fetch_add` stays on a line its own core owns.
+#[derive(Debug)]
+pub struct ShardedU64 {
+    shards: Box<[PaddedU64]>,
+}
+
+/// 128 bytes: the line (or adjacent-line prefetch pair) size on current
+/// x86-64 and aarch64 cores.
+#[derive(Debug, Default)]
+#[repr(align(128))]
+struct PaddedU64(AtomicU64);
+
+impl ShardedU64 {
+    pub fn new(v: u64) -> Self {
+        // Not `rayon::current_num_threads()`: outside a pool it would build the
+        // global pool before `--runThreadN` configures it.
+        let n = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        let shards: Box<[PaddedU64]> = (0..=n).map(|_| PaddedU64::default()).collect();
+        shards[0].0.store(v, Ordering::Relaxed);
+        Self { shards }
+    }
+
+    fn shard(&self) -> &AtomicU64 {
+        let last = self.shards.len() - 1;
+        // A pool larger than the core count folds onto the pool shards.
+        let i = rayon::current_thread_index().map_or(last, |i| if i < last { i } else { i % last });
+        &self.shards[i].0
+    }
+
+    pub fn fetch_add(&self, v: u64, order: Ordering) {
+        self.shard().fetch_add(v, order);
+    }
+
+    /// The sum of the shards; exact once the writers are done.
+    pub fn load(&self, order: Ordering) -> u64 {
+        self.shards.iter().map(|s| s.0.load(order)).sum()
+    }
+
+    /// Set the total (not atomic against concurrent `fetch_add`s).
+    pub fn store(&self, v: u64, order: Ordering) {
+        for s in &self.shards[1..] {
+            s.0.store(0, order);
+        }
+        self.shards[0].0.store(v, order);
+    }
+}
+
+impl Default for ShardedU64 {
+    fn default() -> Self {
+        Self::new(0)
+    }
+}
+
 /// Reason a read could not be mapped
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnmappedReason {
@@ -38,84 +93,84 @@ pub struct BestTr {
 #[derive(Debug)]
 pub struct AlignmentStats {
     /// Total number of reads processed
-    pub total_reads: AtomicU64,
+    pub total_reads: ShardedU64,
     /// Reads that mapped uniquely (exactly 1 locus)
-    pub uniquely_mapped: AtomicU64,
+    pub uniquely_mapped: ShardedU64,
     /// Reads that mapped to multiple loci (2-N loci)
-    pub multi_mapped: AtomicU64,
+    pub multi_mapped: ShardedU64,
     /// Reads that did not map
-    pub unmapped: AtomicU64,
+    pub unmapped: ShardedU64,
     /// Reads that mapped to too many loci (exceeds outFilterMultimapNmax)
-    pub too_many_loci: AtomicU64,
+    pub too_many_loci: ShardedU64,
 
     // --- Log.final.out fields ---
     /// Sum of all input read lengths (for average input read length)
-    pub read_bases: AtomicU64,
+    pub read_bases: ShardedU64,
 
     /// Sum of Match/Equal/Diff lengths from unique mappers (exon-aligned bases)
-    pub mapped_bases: AtomicU64,
+    pub mapped_bases: ShardedU64,
     /// Sum of n_mismatch from unique mappers
-    pub mapped_mismatches: AtomicU64,
+    pub mapped_mismatches: ShardedU64,
     /// Count of Ins CIGAR ops from unique mappers
-    pub mapped_ins_count: AtomicU64,
+    pub mapped_ins_count: ShardedU64,
     /// Sum of Ins op lengths from unique mappers
-    pub mapped_ins_bases: AtomicU64,
+    pub mapped_ins_bases: ShardedU64,
     /// Count of Del CIGAR ops from unique mappers
-    pub mapped_del_count: AtomicU64,
+    pub mapped_del_count: ShardedU64,
     /// Sum of Del op lengths from unique mappers
-    pub mapped_del_bases: AtomicU64,
+    pub mapped_del_bases: ShardedU64,
 
     /// Per-motif splice event counts (unique mappers only).
     /// Index matches encode_motif(): [0]=NonCanonical, [1]=GT/AG, [2]=CT/AC,
     /// [3]=GC/AG, [4]=CT/GC, [5]=AT/AC, [6]=GT/AT
-    pub splices_by_motif: [AtomicU64; 7],
+    pub splices_by_motif: [ShardedU64; 7],
     /// Splice events at annotated junctions (unique mappers only)
-    pub splices_annotated: AtomicU64,
+    pub splices_annotated: ShardedU64,
 
     /// Unmapped reads: too many mismatches
-    pub unmapped_mismatches: AtomicU64,
+    pub unmapped_mismatches: ShardedU64,
     /// Unmapped reads: too short / low score / filtered
-    pub unmapped_short: AtomicU64,
+    pub unmapped_short: ShardedU64,
     /// Unmapped reads: no seeds, no clusters, other
-    pub unmapped_other: AtomicU64,
+    pub unmapped_other: ShardedU64,
 
     /// Number of chimeric reads
-    pub chimeric_reads: AtomicU64,
+    pub chimeric_reads: ShardedU64,
 
     /// Number of half-mapped pairs (one mate mapped, other unmapped/rescue failed)
-    pub half_mapped_pairs: AtomicU64,
+    pub half_mapped_pairs: ShardedU64,
 }
 
 impl Default for AlignmentStats {
     fn default() -> Self {
         Self {
-            total_reads: AtomicU64::new(0),
-            uniquely_mapped: AtomicU64::new(0),
-            multi_mapped: AtomicU64::new(0),
-            unmapped: AtomicU64::new(0),
-            too_many_loci: AtomicU64::new(0),
-            read_bases: AtomicU64::new(0),
-            mapped_bases: AtomicU64::new(0),
-            mapped_mismatches: AtomicU64::new(0),
-            mapped_ins_count: AtomicU64::new(0),
-            mapped_ins_bases: AtomicU64::new(0),
-            mapped_del_count: AtomicU64::new(0),
-            mapped_del_bases: AtomicU64::new(0),
+            total_reads: ShardedU64::new(0),
+            uniquely_mapped: ShardedU64::new(0),
+            multi_mapped: ShardedU64::new(0),
+            unmapped: ShardedU64::new(0),
+            too_many_loci: ShardedU64::new(0),
+            read_bases: ShardedU64::new(0),
+            mapped_bases: ShardedU64::new(0),
+            mapped_mismatches: ShardedU64::new(0),
+            mapped_ins_count: ShardedU64::new(0),
+            mapped_ins_bases: ShardedU64::new(0),
+            mapped_del_count: ShardedU64::new(0),
+            mapped_del_bases: ShardedU64::new(0),
             splices_by_motif: [
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
+                ShardedU64::new(0),
+                ShardedU64::new(0),
+                ShardedU64::new(0),
+                ShardedU64::new(0),
+                ShardedU64::new(0),
+                ShardedU64::new(0),
+                ShardedU64::new(0),
             ],
-            splices_annotated: AtomicU64::new(0),
-            unmapped_mismatches: AtomicU64::new(0),
-            unmapped_short: AtomicU64::new(0),
-            unmapped_other: AtomicU64::new(0),
-            chimeric_reads: AtomicU64::new(0),
-            half_mapped_pairs: AtomicU64::new(0),
+            splices_annotated: ShardedU64::new(0),
+            unmapped_mismatches: ShardedU64::new(0),
+            unmapped_short: ShardedU64::new(0),
+            unmapped_other: ShardedU64::new(0),
+            chimeric_reads: ShardedU64::new(0),
+            half_mapped_pairs: ShardedU64::new(0),
         }
     }
 }
