@@ -3397,7 +3397,11 @@ pub(crate) fn stitch_seeds_core(
     // Sort ascending by read_pos (positive-strand coordinates after conversion).
     // STAR's WA array is sorted by aRstart (positive-strand read position, ascending).
     // With forward genome coords, gaps are computed correctly for both strands.
-    wa_entries.sort_by(|a, b| a.read_pos.cmp(&b.read_pos).then(b.length.cmp(&a.length)));
+    // Stable, on aRstart alone: STAR puts an align after those already at its aRstart
+    // (`ReadAlign_assignAlignToWindow.cpp:29,109`), so ties keep their arrival order,
+    // as `cluster_seeds` left them. That order is the recursion's, and it decides which
+    // of two tied transcripts comes first (`stitchWindowAligns.cpp:274-290`).
+    wa_entries.sort_by_key(|wa| wa.read_pos);
 
     // Cap entries to prevent exponential blowup in the recursive stitcher.
     // With anchor-only filtering, this limit is rarely hit, but keep as a safety net.
@@ -4402,5 +4406,56 @@ mod tests {
             );
             assert!(out.is_none(), "same-diagonal stitch at {start} must fail");
         }
+    }
+
+    /// Aligns at one aRstart keep their arrival order in the window, shorter one
+    /// first here, as STAR's `assignAlignToWindow` leaves them; that order decides
+    /// which of two tied transcripts (an insertion placed either side of a
+    /// homopolymer) is recorded first.
+    #[test]
+    fn tied_transcripts_follow_window_arrival_order() {
+        let enc = |s: &str| -> Vec<u8> {
+            s.bytes()
+                .map(|b| match b {
+                    b'A' => 0,
+                    b'C' => 1,
+                    b'G' => 2,
+                    _ => 3,
+                })
+                .collect()
+        };
+        let (p, q) = ("ACGTTGCACGTC", "GTCCATGCTGTC");
+        let index = make_index_with_seq(&enc(&format!("{p}AAAA{q}")));
+        let read = enc(&format!("{p}AAAAA{q}"));
+        let scorer = AlignmentScorer::from_params_minimal();
+        let wa = |read_pos: usize, length: usize, genome_pos: u64, sj_a| WindowAlignment {
+            seed_idx: 0,
+            read_pos,
+            length,
+            genome_pos,
+            sa_pos: genome_pos,
+            n_rep: 1,
+            is_anchor: true,
+            mate_id: 2,
+            sj_a,
+        };
+        let cluster = SeedCluster {
+            alignments: vec![
+                wa(0, 12, 0, Some(0)),
+                wa(0, 16, 0, None),
+                wa(17, 12, 16, None),
+            ],
+            chr_idx: 0,
+            genome_start: 0,
+            genome_end: 28,
+            is_reverse: false,
+            anchor_idx: 0,
+            anchor_bin: 0,
+        };
+        let cigars: Vec<String> = stitch_seeds_with_jdb(&cluster, &read, &index, &scorer, None, 10)
+            .iter()
+            .map(Transcript::cigar_string)
+            .collect();
+        assert_eq!(cigars[..2], ["12M1I16M", "16M1I12M"]);
     }
 }
