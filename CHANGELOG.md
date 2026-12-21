@@ -26,6 +26,11 @@ Sections commonly used: Features, Bug fixes, Other changes.
   stays `trBest` and fails `mappedFilter` on mismatches; rustar-aligner rejected the stitch
   and reported a lower-scoring single-mate transcript instead. On C. elegans 500k PE 2x150 this moved 437 reads (STAR
   535 / 9,496, rustar-aligner 98 / 9,933 before); alignments are unchanged.
+- An annotated junction shorter than `--alignIntronMin` counts as a junction in the
+  short-exon check, as in STAR (`stitchWindowAligns.cpp:98-102`). It was taken for a
+  deletion there, so the next junction was read with its annotation and a 2 bp exon between
+  them passed: yeast read ERR12389696.6581810 got two extra alignments
+  (`5M19N2M93651N143M`, `NH:i:4` instead of 2) and `SJ.out.tab` two extra junctions.
 - A pair with one aligned mate is no longer reported as one unique location. Single-mate
   alignments now compete with pairs for the score range, the primary and `NH`, and pass the
   same `mappedFilter` and `--outFilterMultimapNmax` checks: a mate in a 3-copy repeat gets
