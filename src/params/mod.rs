@@ -540,6 +540,17 @@ pub struct Parameters {
     #[arg(long = "readFilesCommand")]
     pub read_files_command: Option<String>,
 
+    /// Shell that runs `--readFilesCommand`; `-` means `/bin/sh` (`sh` from
+    /// `PATH` on Windows). STAR's `sysShell`.
+    #[arg(long = "sysShell", default_value = "-")]
+    pub sys_shell: String,
+
+    /// Files of `name value...` lines read before the command line, which
+    /// overrides them (`Parameters.cpp:418-432`). `-` means none. See
+    /// `expand_parameters_files`.
+    #[arg(long = "parametersFiles", num_args = 1.., default_value = "-")]
+    pub parameters_files: Vec<String>,
+
     /// Prefix prepended to every path in `--readFilesIn`.
     #[arg(long = "readFilesPrefix", default_value = "")]
     pub read_files_prefix: String,
@@ -1520,6 +1531,191 @@ fn join_read_files_command(args: &[OsString]) -> Vec<OsString> {
     joined
 }
 
+/// Parameters STAR takes only from the command line (`inputLevelAllowed` 2,
+/// `Parameters.cpp:27,89-92`); a parameter file that sets one is an error.
+const COMMAND_LINE_ONLY: [&str; 5] = [
+    "parametersFiles",
+    "outFileNamePrefix",
+    "outTmpDir",
+    "outTmpKeep",
+    "outStd",
+];
+
+/// The words of a parameter-file line after its name, as STAR's
+/// `inputOneValue<string>` reads them (`ParameterInfo.h:31-42`): a value that
+/// starts with `"` runs to the next `"` and may hold spaces.
+fn parameter_file_values(rest: &str) -> Vec<String> {
+    let mut values = Vec::new();
+    let mut rest = rest.trim_start();
+    while !rest.is_empty() {
+        if let Some(quoted) = rest.strip_prefix('"') {
+            let end = quoted.find('"').unwrap_or(quoted.len());
+            values.push(quoted[..end].to_string());
+            rest = quoted.get(end + 1..).unwrap_or("");
+        } else {
+            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            values.push(rest[..end].to_string());
+            rest = &rest[end..];
+        }
+        rest = rest.trim_start();
+    }
+    values
+}
+
+/// Put the parameters of `--parametersFiles` before the command line's, as STAR
+/// reads them (`Parameters.cpp:418-439`, `Parameters::scanOneLine`):
+///
+/// - A blank line, or one whose first word starts with `#` or `//`, is skipped.
+/// - A name with no value, a name this build does not know, a command-line-only
+///   parameter, or a name given twice in one file is an error.
+/// - A later file overrides an earlier one, and the command line overrides the
+///   files. A parameter given on the command line is left out of the file side,
+///   so clap neither appends to a multi-value parameter nor refuses a repeat.
+///
+/// Each value is passed to clap, as on the command line, so `drop_extra_values`
+/// sees file lines too.
+fn expand_parameters_files(
+    args: &[OsString],
+    command: &clap::Command,
+) -> Result<Vec<OsString>, clap::Error> {
+    use clap::error::ErrorKind;
+
+    let words: Vec<String> = args
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    // The command line's parameter names, `--name` or `--name=value`.
+    let given: std::collections::HashSet<&str> = words
+        .iter()
+        .skip(1)
+        .filter_map(|w| w.strip_prefix("--"))
+        .map(|w| w.split_once('=').map_or(w, |(name, _)| name))
+        .collect();
+    // The values of `--parametersFiles`, up to the next `--` word as in STAR.
+    let mut files = Vec::new();
+    for (i, w) in words.iter().enumerate() {
+        if let Some(v) = w.strip_prefix("--parametersFiles=") {
+            files.push(v.to_string());
+        } else if w == "--parametersFiles" {
+            files.extend(
+                words[i + 1..]
+                    .iter()
+                    .take_while(|v| !v.starts_with("--"))
+                    .cloned(),
+            );
+        }
+    }
+    // STAR looks only at the first value for `-` (`Parameters.cpp:418`).
+    if files.first().is_none_or(|f| f == "-") {
+        return Ok(args.to_vec());
+    }
+
+    let known: std::collections::HashSet<&str> = command
+        .get_arguments()
+        .filter_map(|a| a.get_long())
+        .collect();
+    let error = |msg: String| command.clone().error(ErrorKind::InvalidValue, msg);
+    // (name, values), in file order; a later file replaces an earlier entry.
+    let mut entries: Vec<(String, Vec<String>)> = Vec::new();
+    for file in &files {
+        let text = std::fs::read_to_string(file).map_err(|e| {
+            error(format!(
+                "could not open user-defined parameters file {file}: {e}"
+            ))
+        })?;
+        let mut in_this_file = std::collections::HashSet::new();
+        for (n, line) in text.lines().enumerate() {
+            let at = format!("in {file}, line {}", n + 1);
+            let line = line.trim_start();
+            let (name, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+            if name.is_empty() || name.starts_with('#') || name.starts_with("//") {
+                continue;
+            }
+            let values = parameter_file_values(rest);
+            if values.is_empty() {
+                return Err(error(format!("empty value for parameter \"{name}\" {at}")));
+            }
+            if !known.contains(name) {
+                return Err(error(format!(
+                    "unrecognized parameter name \"{name}\" {at}"
+                )));
+            }
+            if COMMAND_LINE_ONLY.contains(&name) {
+                return Err(error(format!(
+                    "parameter \"{name}\" can only be given on the command line, not {at}"
+                )));
+            }
+            if !in_this_file.insert(name.to_string()) {
+                return Err(error(format!("duplicate parameter \"{name}\" {at}")));
+            }
+            entries.retain(|(e, _)| e != name);
+            entries.push((name.to_string(), values));
+        }
+    }
+
+    let mut out = Vec::with_capacity(args.len() + 2 * entries.len());
+    out.extend(args.first().cloned());
+    for (name, values) in entries {
+        if !given.contains(name.as_str()) {
+            out.push(OsString::from(format!("--{name}")));
+            out.extend(values.into_iter().map(OsString::from));
+        }
+    }
+    out.extend(args.iter().skip(1).cloned());
+    Ok(out)
+}
+
+/// Leave out the words after a parameter beyond the most it takes, as STAR
+/// reads only the values it needs and ignores the rest of the line
+/// (`ParameterInfo.h:24-29, 70-72`, `Parameters.cpp:1205-1268`): with
+/// `--outFilterMismatchNmax 3 4` STAR runs with 3. As in STAR, a parameter's
+/// words run to the next word starting with `--`. Returns the arguments to
+/// parse and, for each parameter that had extra words, its name and those
+/// words, which the caller reports as a warning.
+fn drop_extra_values(
+    args: &[OsString],
+    command: &clap::Command,
+) -> (Vec<OsString>, Vec<(String, Vec<String>)>) {
+    let mut command = command.clone();
+    command.build();
+    let most_values = |name: &str| {
+        command
+            .get_arguments()
+            .find(|a| a.get_long() == Some(name))
+            .and_then(clap::Arg::get_num_args)
+            .map(|r| r.max_values())
+    };
+    let mut kept = Vec::with_capacity(args.len());
+    let mut dropped = Vec::new();
+    let mut rest = args.iter().peekable();
+    kept.extend(rest.next().cloned());
+    while let Some(arg) = rest.next() {
+        kept.push(arg.clone());
+        let word = arg.to_string_lossy();
+        let Some(name) = word.strip_prefix("--") else {
+            continue;
+        };
+        let (name, taken) = name.split_once('=').map_or((name, 0), |(n, _)| (n, 1));
+        let Some(most) = most_values(name) else {
+            continue;
+        };
+        let mut extra = Vec::new();
+        let mut n = taken;
+        while let Some(value) = rest.next_if(|a| !a.as_encoded_bytes().starts_with(b"--")) {
+            if n < most {
+                kept.push(value.clone());
+            } else {
+                extra.push(value.to_string_lossy().into_owned());
+            }
+            n += 1;
+        }
+        if !extra.is_empty() {
+            dropped.push((name.to_string(), extra));
+        }
+    }
+    (kept, dropped)
+}
+
 /// Whether a read file cannot be opened a second time from its start: a FIFO,
 /// a pipe or a socket, or anything under `/dev/`. `/dev/stdin` and `/dev/fd/N`
 /// can stat as a regular file when redirected from one, and on macOS opening
@@ -1854,9 +2050,16 @@ impl Parameters {
         let args: Vec<_> = args.into_iter().map(Into::into).collect();
 
         let mut command = <Self as clap::CommandFactory>::command();
-        let matches = command
-            .clone()
-            .get_matches_from(join_read_files_command(&args));
+        let expanded = expand_parameters_files(&args, &command)?;
+        // After the join, so the words of `--readFilesCommand` are one value.
+        let (expanded, dropped) = drop_extra_values(&join_read_files_command(&expanded), &command);
+        for (name, extra) in &dropped {
+            log::warn!(
+                "--{name} takes fewer values than were given; ignoring {} as STAR does",
+                extra.join(" ")
+            );
+        }
+        let matches = command.clone().get_matches_from(expanded);
         let mut params = <Self as clap::FromArgMatches>::from_arg_matches(&matches)?;
 
         // A first value of `-` means no command, whatever follows it
@@ -2838,6 +3041,17 @@ impl Parameters {
         Ok(params)
     }
 
+    /// `--readFilesCommand` with the shell `--sysShell` names, or `None` when
+    /// there is no command.
+    pub fn read_command(&self) -> Option<crate::io::fastq::ReadFilesCommand> {
+        self.read_files_command
+            .clone()
+            .map(|command| crate::io::fastq::ReadFilesCommand {
+                command,
+                shell: self.sys_shell.clone(),
+            })
+    }
+
     /// Returns true if `--quantMode GeneCounts` was requested.
     pub fn quant_gene_counts(&self) -> bool {
         self.quant_mode.iter().any(|m| m == "GeneCounts")
@@ -3002,6 +3216,183 @@ mod tests {
         let mut full = vec!["rustar-aligner"];
         full.extend_from_slice(args);
         Parameters::try_parse_from(&full)
+    }
+
+    // ── --parametersFiles ────────────────────────────────────────────────
+
+    fn write_param_file(dir: &std::path::Path, name: &str, body: &str) -> String {
+        let path = dir.join(name);
+        std::fs::write(&path, body).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn parameters_file_sets_values_and_skips_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = write_param_file(
+            dir.path(),
+            "p.txt",
+            "# a comment\n// another comment\n\n   \noutFilterMismatchNmax 3\n\
+             runThreadN 4\noutSAMattributes NH HI AS nM\n\
+             soloOutFormatFeaturesGeneField3 \"Gene Expression\"\n",
+        );
+        let p = try_parse(&["--readFilesIn", "r.fq", "--parametersFiles", &f]).unwrap();
+        assert_eq!(p.out_filter_mismatch_nmax, 3);
+        assert_eq!(p.run_thread_n, NonZeroUsize::new(4).unwrap());
+        assert_eq!(p.solo_out_format_features_gene_field3, "Gene Expression");
+        // `--parametersFiles=` and a multi-word command, as on the command line.
+        let g = write_param_file(dir.path(), "g.txt", "readFilesCommand gunzip -c\n");
+        let p = try_parse(&["--readFilesIn", "r.fq", &format!("--parametersFiles={g}")]).unwrap();
+        assert_eq!(p.read_files_command.as_deref(), Some("gunzip   -c"));
+    }
+
+    #[test]
+    fn parameters_file_is_overridden_by_the_command_line_and_later_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = write_param_file(
+            dir.path(),
+            "a.txt",
+            "outFilterMismatchNmax 3\nreadFilesIn a.fq b.fq\nrunThreadN 2\n",
+        );
+        let b = write_param_file(dir.path(), "b.txt", "runThreadN 5\n");
+        let p = try_parse(&[
+            "--parametersFiles",
+            &a,
+            &b,
+            "--outFilterMismatchNmax=7",
+            "--readFilesIn",
+            "c.fq",
+        ])
+        .unwrap();
+        assert_eq!(p.out_filter_mismatch_nmax, 7);
+        // Replaced, not appended to.
+        assert_eq!(p.read_files_in, vec![PathBuf::from("c.fq")]);
+        assert_eq!(p.run_thread_n, NonZeroUsize::new(5).unwrap());
+    }
+
+    #[test]
+    fn parameters_file_dash_means_none() {
+        let p = try_parse(&["--readFilesIn", "r.fq", "--parametersFiles", "-"]).unwrap();
+        assert_eq!(p.parameters_files, vec!["-".to_string()]);
+    }
+
+    /// Words beyond what a parameter takes are ignored, as STAR reads only the
+    /// values it needs, and reported so the caller can warn.
+    #[test]
+    fn extra_values_are_ignored_as_star() {
+        let p = try_parse(&[
+            "--readFilesIn",
+            "r.fq",
+            "--outFilterMismatchNmax",
+            "3",
+            "4",
+            "--clip3pNbases",
+            "1",
+            "2",
+            "5",
+            "--outSJfilterOverhangMin",
+            "30",
+            "12",
+            "12",
+            "12",
+            "99",
+            "--readFilesCommand",
+            "gunzip",
+            "-c",
+        ])
+        .unwrap();
+        assert_eq!(p.out_filter_mismatch_nmax, 3);
+        assert_eq!(p.clip3p_nbases, vec![1, 2]);
+        assert_eq!(p.out_sj_filter_overhang_min, vec![30, 12, 12, 12]);
+        assert_eq!(p.read_files_command.as_deref(), Some("gunzip   -c"));
+
+        let command = <Parameters as clap::CommandFactory>::command();
+        let args: Vec<OsString> = [
+            "prog",
+            "--outFilterMismatchNmax",
+            "3",
+            "4",
+            "x",
+            "--runThreadN=2",
+            "9",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+        let (kept, dropped) = drop_extra_values(&args, &command);
+        assert_eq!(
+            kept,
+            &args[..3]
+                .iter()
+                .chain(&args[5..6])
+                .cloned()
+                .collect::<Vec<_>>()[..]
+        );
+        assert_eq!(
+            dropped,
+            vec![
+                (
+                    "outFilterMismatchNmax".to_string(),
+                    vec!["4".to_string(), "x".to_string()]
+                ),
+                ("runThreadN".to_string(), vec!["9".to_string()]),
+            ]
+        );
+
+        // A parameter-file line with a trailing comment, as STAR reads it.
+        let dir = tempfile::tempdir().unwrap();
+        let f = write_param_file(
+            dir.path(),
+            "p.txt",
+            "outFilterMismatchNmax 6 // max mismatches\n",
+        );
+        let p = try_parse(&["--readFilesIn", "r.fq", "--parametersFiles", &f]).unwrap();
+        assert_eq!(p.out_filter_mismatch_nmax, 6);
+    }
+
+    /// The errors of STAR's `Parameters::scanOneLine` and the missing file of
+    /// `Parameters.cpp:426-430`.
+    #[test]
+    fn parameters_file_errors_as_star() {
+        let dir = tempfile::tempdir().unwrap();
+        for (body, expected) in [
+            (
+                "notAParameter 1\n",
+                "unrecognized parameter name \"notAParameter\"",
+            ),
+            (
+                "outFilterMismatchNmax\n",
+                "empty value for parameter \"outFilterMismatchNmax\"",
+            ),
+            (
+                "parametersFiles other.txt\n",
+                "can only be given on the command line",
+            ),
+            (
+                "outFileNamePrefix out/\n",
+                "can only be given on the command line",
+            ),
+            (
+                "runThreadN 2\nrunThreadN 3\n",
+                "duplicate parameter \"runThreadN\"",
+            ),
+        ] {
+            let f = write_param_file(dir.path(), "p.txt", body);
+            let err = try_parse(&["--readFilesIn", "r.fq", "--parametersFiles", &f])
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(expected), "{body:?}: {err}");
+            assert!(err.contains("p.txt, line"), "{body:?}: {err}");
+        }
+        let err = try_parse(&[
+            "--readFilesIn",
+            "r.fq",
+            "--parametersFiles",
+            "/no/such/p.txt",
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("/no/such/p.txt"), "{err}");
     }
 
     #[test]

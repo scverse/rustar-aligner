@@ -130,6 +130,9 @@ Sections commonly used: Features, Bug fixes, Other changes.
   the window, as in STAR's `assignAlignToWindow`; the stitcher re-sorted them
   longer first, which changed the order its recursion found the two
   alignments.
+- A junction near the genome's start or end no longer stops the run. `sjdb flanking window ... donor underflows` was fatal, for a GTF at `genomeGenerate` and for a novel junction after pass 1 of a two-pass run, while the same flank on a later contig simply read spacers. A flank before the genome's start reads spacers, and one past its end reads what STAR reads there: the reverse strand at `genomeGenerate`, the index's own junction flanks and then spacers at mapping. A junction closer to the genome's start than `--sjdbOverhang` aligns at its own coordinates: the donor was placed `--sjdbOverhang` minus the start bases too far right. See `DIVERGENCE.md` §3.5.
+- On-the-fly insertion that drops an old junction rebuilds the SAindex. It used to keep stale values, which misdirected seeds and could panic mid-alignment.
+- A damaged index is refused at load. A short `SA` or `SAindex` used to read as zeros or panic mid-run, and garbage in `chrLength.txt` or `chrStart.txt` panicked. See `DIVERGENCE.md` §4.10.
 
 ### Other changes
 
@@ -213,6 +216,15 @@ Sections commonly used: Features, Bug fixes, Other changes.
   Output-neutral, verified by an empty diff on 20 M read pairs.
 
 ### Features
+
+- `--parametersFiles` and `--sysShell` are accepted, as in STAR 2.7.11b.
+  Parameter files are read before the command line, which overrides them,
+  with STAR's rules for comments, quoted values and errors
+  (`Parameters.cpp:418-439`, `Parameters::scanOneLine`). `--sysShell` names
+  the shell that runs `--readFilesCommand`. Words after a parameter beyond
+  the values it takes are ignored with a warning, in a file as on the command
+  line; STAR ignores them without one (`ParameterInfo.h:24-29, 70-72`). They
+  were an error before.
 
 - `--outFilterMismatchNoverReadLmax` is accepted (default 1.0), as in STAR
   2.7.11b. It caps the mismatches of a read at this fraction of its length
@@ -386,6 +398,16 @@ Sections commonly used: Features, Bug fixes, Other changes.
   fails a test.
 
 ### Bug fixes
+
+- **`ReadsPerGene.out.tab` stranded columns use each exon's strand.**
+  Columns 3 and 4 took one strand per gene, from its first exon, so a gene
+  ID with transcripts on both strands put every read in one column. Like
+  STAR (`exG.str`, `Transcriptome_geneCountsAddAlign.cpp`), a read now
+  counts for a gene in a stranded column when an exon it overlaps is on that
+  strand. A transcript with strand `.` is strand 0 in `transcriptInfo.tab`
+  and `exonGeTrInfo.tab` (it was 1), and its exons count in both stranded
+  columns, as in STAR. STARsolo's `tr_strand == 1` test now treats such a
+  transcript as reverse, also as STAR does.
 
 - **STARsolo's stats files as STAR writes them.** `Solo.out/Barcodes.stats`,
   `<feature>/Features.stats` and `<feature>/UMIperCellSorted.txt` were not

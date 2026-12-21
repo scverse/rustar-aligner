@@ -277,6 +277,18 @@ There are none at present. The four yeast PE reads once listed here now match ST
 
 ---
 
+### 3.5 `SAindex` with an oversized `--genomeSAindexNbases` and a junction flank past the genome end
+
+**What STAR does.** STAR copies junction flanks straight from `G` (`sjdbPrepare.cpp:211-212`). At `genomeGenerate` the reverse strand follows `G` (`Genome_genomeGenerate.cpp:178-182`), so an acceptor flank that runs past the end of the genome reads the padding, then `comp(G[2n-1-p])`. At mapping, `G` is followed by the junction flanks of the loaded index, then spacers (`Genome_genomeLoad.cpp:315-322`), and the flank reads those (`sjdbInsertJunctions.cpp:49`).
+
+**What rustar-aligner does.** The same (`build_gsj`, `PastEnd`). On two contigs of 4094 bases with `--genomeChrBinNbits 12 --sjdbOverhang 100` and a junction whose acceptor flank runs past the end, `Genome`, `SA`, `sjdbList.out.tab` and `sjdbInfo.txt` are byte-identical to STAR's, at `genomeGenerate` and after insertion at mapping. `SAindex` is identical at `--genomeSAindexNbases 5`, STAR's recommended value for that genome. At the default 14, above the value STAR warns is too large, 21628 bytes of `SAindex` differed for one genome sequence and none for another.
+
+**Why.** Not found.
+
+**Impact.** Needs a junction within `--sjdbOverhang` bases of the end of the last chromosome and an `SAindex` larger than STAR recommends. Alignments with the differing `SAindex` were identical to STAR's.
+
+**Source.** `src/index/sa_index.rs`, `src/junction/sjdb_insert.rs` (`build_gsj`).
+
 ## 4. Implementation divergences (no intended output difference)
 
 These differ in *how* a result is produced, not *what* is produced. They are documented so a reviewer chasing a discrepancy knows the mechanism differs by design.
@@ -343,7 +355,7 @@ rustar-aligner uses an in-tree splitmix64 (`src/rng.rs`) rather than the `rand` 
 
 **What STAR does.** Joins the values with three spaces, with `-` meaning no command (`Parameters_readFilesInit.cpp:142-149`), and writes, for each mate, one script holding the command line and the file name in double quotes, once per file (`Parameters_openReadsFiles.cpp:40-70`, the quoted name at `:70`), which the default shell runs (`:83-93`). It first refuses a read file it cannot open, even if the command would not read it (`:58-66`). So the shell expands a `$`, a backtick or a `\` in the name, and a `"` ends the quotes. `--sysShell` chooses the shell.
 
-**What rustar-aligner does.** Same command line and same shell, with these differences. The file name reaches the command through the environment variable `RUSTAR_READ_FILE`, so it stays literal. Each file gets its own shell, so a variable or a `cd` in the command does not carry over to the next file. A read file that cannot be opened is left for the command to report: `gzip -dc` on a missing file fails the run (4.6), while a command that ignores its file name still runs. `--sysShell` is not accepted, as `tests/parameter_surface.rs` records. On Windows, which STAR does not support, the shell is `sh` from `PATH`, and is required: without one, the run stops with a message.
+**What rustar-aligner does.** Same command line and same shell, with these differences. The file name reaches the command through the environment variable `RUSTAR_READ_FILE`, so it stays literal. Each file gets its own shell, so a variable or a `cd` in the command does not carry over to the next file. A read file that cannot be opened is left for the command to report: `gzip -dc` on a missing file fails the run (4.6), while a command that ignores its file name still runs. `--sysShell` names the shell, as in STAR, where it goes on the script's `#!` line (`:45-47`). On Windows, which STAR does not support, the default shell is `sh` from `PATH`, and is required: without one, the run stops with a message.
 
 **Why.** A file name is data, and a literal one needs no quoting rules. Leaving out the check keeps a FIFO readable through a command: measured with 2.7.11b, `--readFilesCommand cat` on a FIFO was still blocked when stopped after 12 s, where rustar-aligner maps all reads.
 
@@ -374,6 +386,16 @@ rustar-aligner uses an in-tree splitmix64 (`src/rng.rs`) rather than the `rand` 
 **Impact.** A pair whose mates are named differently apart from these suffixes (for example `r1a` / `r1b`) fails the run where STAR aligns it. QNAME is mate 1's full name, as in STAR.
 
 **Source.** `strip_mate_suffix` and `PairedFastqReader::next_paired` in `src/io/fastq.rs`.
+
+### 4.10 A damaged index is refused
+
+**What STAR does.** It reads `SA` at the size recorded in `genomeParameters.txt` without checking how many bytes it got, reads `SAindex` from its header, and parses the chromosome tables with `>>` (`Genome_genomeLoad.cpp:139-147`, `Genome.cpp:166-192`). An `SA` 40 bytes short, or a non-numeric `chrLength.txt`, loads and maps with exit 0. An `SA` cut in half hangs. An `SAindex` cut to 70 % or a `chrStart.txt` with too few lines segfaults.
+
+**What rustar-aligner does.** It exits 1 with an error that names the file and both sizes. `SA` must match its recorded size (when one is recorded), `SAindex` must hold the data its header describes, and the chromosome tables must parse and agree in length.
+
+**Why.** A copy of the index cut short is the realistic cause, and STAR's output from one is a crash, a hang or silently wrong.
+
+**Source.** `src/index/io.rs` (`load_suffix_array`, `load_sa_index`, `parse_u64_lines`).
 
 ## 5. Known residual single-read differences
 

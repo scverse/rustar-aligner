@@ -187,7 +187,7 @@ pub fn decode_gsj_hit(
         return Vec::new();
     }
 
-    let donor_genome_start = pj.original_start().saturating_sub(overhang);
+    let donor_genome_start = pj.original_start().wrapping_sub(overhang);
     let acceptor_genome_start = pj.original_end() + 1;
 
     if slot_offset + length as u64 <= overhang || slot_offset >= overhang {
@@ -199,7 +199,7 @@ pub fn decode_gsj_hit(
     } else {
         let donor_len = (overhang - slot_offset) as usize;
         let acceptor_len = length - donor_len;
-        let donor_real = donor_genome_start + slot_offset;
+        let donor_real = donor_genome_start.wrapping_add(slot_offset);
         let acceptor_real = acceptor_genome_start;
         vec![
             (donor_real, 0, donor_len),
@@ -503,6 +503,20 @@ fn merge_cross_strand(
     }
 }
 
+/// What follows the genome for an acceptor flank that runs past its end.
+/// STAR copies flanks straight from `G` (`sjdbPrepare.cpp:211-212`), so the
+/// flank reads whatever is in memory after the last chromosome.
+#[derive(Clone, Copy)]
+pub enum PastEnd<'a> {
+    /// At `genomeGenerate`: the reverse strand, kept right after `G`
+    /// (`Genome_genomeGenerate.cpp:178-182`), so position `p` reads `comp(G[2n-1-p])`.
+    ReverseStrand,
+    /// At mapping: the index's own junction flanks, the rest of the loaded
+    /// `Genome` file, then spacers (`Genome_genomeLoad.cpp:315-322`). Empty for
+    /// an index without junctions.
+    Bytes(&'a [u8]),
+}
+
 /// Build the Gsj buffer — the concatenated splice-junction flanking
 /// sequences STAR appends to the Genome binary at `genomeGenerate`.
 ///
@@ -515,11 +529,15 @@ fn merge_cross_strand(
 /// Callers supply junctions in sorted/deduplicated order (via
 /// [`sort_and_dedup`]). `genome` is read through
 /// `Genome::sequence[..n_genome_real]`.
+///
+/// `past_end`: what an acceptor flank reads past the end of the genome, see
+/// [`PastEnd`]. A donor flank before the start always reads spacers.
 pub fn build_gsj(
     junctions: &[PreparedJunction],
     genome: &Genome,
     n_genome_real: u64,
     sjdb_overhang: u32,
+    past_end: PastEnd<'_>,
 ) -> Result<Vec<u8>, Error> {
     let overhang = sjdb_overhang as usize;
     let sjdb_length = 2 * overhang + 1;
@@ -527,21 +545,39 @@ pub fn build_gsj(
     let mut gsj = vec![GSJ_SPACING; junctions.len() * sjdb_length];
 
     for (i, pj) in junctions.iter().enumerate() {
-        let donor_start = pj
-            .original_start()
-            .checked_sub(overhang as u64)
-            .ok_or_else(|| sjdb_bounds_err(pj, overhang, "donor underflows"))?;
-        let acceptor_start = pj.original_end() + 1;
-
-        let d0 = donor_start as usize;
-        let a0 = acceptor_start as usize;
-        if d0 + overhang > forward.len() || a0 + overhang > forward.len() {
-            return Err(sjdb_bounds_err(pj, overhang, "flank overruns genome"));
+        let start = pj.original_start() as usize;
+        let a0 = pj.original_end() as usize + 1;
+        if a0 > forward.len() {
+            return Err(sjdb_bounds_err(pj, overhang, "intron overruns genome"));
         }
 
+        // A flank running past either end of the genome keeps its spacer bytes
+        // for the missing part, what STAR reads from the padding around G,
+        // except past the end, where `past_end` says what follows the genome.
         let base = i * sjdb_length;
-        gsj[base..base + overhang].copy_from_slice(&forward[d0..d0 + overhang]);
-        gsj[base + overhang..base + 2 * overhang].copy_from_slice(&forward[a0..a0 + overhang]);
+        let donor_len = overhang.min(start);
+        gsj[base + overhang - donor_len..base + overhang]
+            .copy_from_slice(&forward[start - donor_len..start]);
+        let acceptor_len = overhang.min(forward.len() - a0);
+        gsj[base + overhang..base + overhang + acceptor_len]
+            .copy_from_slice(&forward[a0..a0 + acceptor_len]);
+        let n = forward.len();
+        match past_end {
+            PastEnd::ReverseStrand => {
+                for k in acceptor_len..overhang.min(2 * n - a0) {
+                    let b = forward[2 * n - 1 - (a0 + k)];
+                    gsj[base + overhang + k] = if b < 4 { 3 - b } else { b };
+                }
+            }
+            PastEnd::Bytes(after) => {
+                for k in acceptor_len..overhang {
+                    match after.get(a0 + k - n) {
+                        Some(&b) => gsj[base + overhang + k] = b,
+                        None => break,
+                    }
+                }
+            }
+        }
         // base + 2*overhang = trailing spacer, already initialized.
     }
 
@@ -893,7 +929,7 @@ mod tests {
         f[203] = 1;
         let g = make_test_genome(f);
         let junction = pj(0, 100, 200, 1, 0, 1);
-        let gsj = build_gsj(&[junction], &g, g.n_genome, 3).unwrap();
+        let gsj = build_gsj(&[junction], &g, g.n_genome, 3, PastEnd::ReverseStrand).unwrap();
         assert_eq!(gsj, vec![0, 1, 2, 3, 0, 1, GSJ_SPACING]);
     }
 
@@ -917,7 +953,7 @@ mod tests {
         // start_pos/end_pos are SHIFTED (stored form for motif==0).
         // With shift_left=2, original_start = 102, original_end = 199.
         let junction = pj(0, 100, 197, 0, 2, 0);
-        let gsj = build_gsj(&[junction], &g, g.n_genome, 4).unwrap();
+        let gsj = build_gsj(&[junction], &g, g.n_genome, 4, PastEnd::ReverseStrand).unwrap();
         // Donor: forward[98..102] = [0,1,2,3]
         // Acceptor: forward[200..204] = [2,3,0,1]
         assert_eq!(gsj, vec![0, 1, 2, 3, 2, 3, 0, 1, GSJ_SPACING]);
@@ -941,7 +977,7 @@ mod tests {
         let g = make_test_genome(f);
         let a = pj(0, 100, 200, 1, 0, 1);
         let b = pj(0, 300, 350, 1, 0, 1);
-        let gsj = build_gsj(&[a, b], &g, g.n_genome, 2).unwrap();
+        let gsj = build_gsj(&[a, b], &g, g.n_genome, 2, PastEnd::ReverseStrand).unwrap();
         // sjdb_length = 5 (2 donor + 2 acceptor + 1 spacer) per junction.
         assert_eq!(
             gsj,
@@ -961,21 +997,52 @@ mod tests {
     }
 
     #[test]
-    fn build_gsj_errors_when_flank_underflows() {
-        // Junction too close to the left edge → donor_start underflows.
-        let g = make_test_genome(vec![0u8; 300]);
-        let bad = pj(0, 3, 200, 1, 0, 1); // original_start=3; overhang 10 underflows
-        let err = build_gsj(&[bad], &g, g.n_genome, 10).unwrap_err();
-        assert!(format!("{err}").contains("underflows"));
+    fn build_gsj_pads_a_donor_flank_before_the_genome_start() {
+        let g = make_test_genome((0..300).map(|i| (i % 4) as u8).collect());
+        let near = pj(0, 3, 200, 1, 0, 1); // original_start=3, overhang 10
+        let gsj = build_gsj(&[near], &g, g.n_genome, 10, PastEnd::ReverseStrand).unwrap();
+        // Seven spacers, then bases 0..3, then the acceptor from original_end+1.
+        assert_eq!(&gsj[..10], &[5, 5, 5, 5, 5, 5, 5, 0, 1, 2]);
+        assert_eq!(gsj[10], (201 % 4) as u8);
+    }
+
+    /// Past the end STAR reads its reverse strand at genomeGenerate, `comp(G[2n-1-p])`,
+    /// and spacers at mapping.
+    #[test]
+    fn build_gsj_acceptor_flank_past_the_genome_end() {
+        let g = make_test_genome((0..300).map(|i| (i % 4) as u8).collect());
+        let near = pj(0, 50, 294, 1, 0, 1); // acceptor starts at 295: five real bases
+        let real = [3, 0, 1, 2, 3];
+        let generate = build_gsj(
+            std::slice::from_ref(&near),
+            &g,
+            g.n_genome,
+            10,
+            PastEnd::ReverseStrand,
+        )
+        .unwrap();
+        assert_eq!(&generate[10..15], &real);
+        assert_eq!(&generate[15..20], &[0, 1, 2, 3, 0]); // comp of bases 299, 298, ..., 295
+        let mapping = build_gsj(
+            std::slice::from_ref(&near),
+            &g,
+            g.n_genome,
+            10,
+            PastEnd::Bytes(&[]),
+        )
+        .unwrap();
+        assert_eq!(&mapping[10..15], &real);
+        assert_eq!(&mapping[15..20], &[5, 5, 5, 5, 5]);
+        // With junctions in the index, the flank reads their bytes first.
+        let loaded = build_gsj(&[near], &g, g.n_genome, 10, PastEnd::Bytes(&[2, 1, 0])).unwrap();
+        assert_eq!(&loaded[15..20], &[2, 1, 0, 5, 5]);
     }
 
     #[test]
-    fn build_gsj_errors_when_flank_overruns_genome() {
-        // Acceptor overruns the right edge.
+    fn build_gsj_errors_when_the_intron_overruns_the_genome() {
         let g = make_test_genome(vec![0u8; 300]);
-        // original_end = 295, overhang = 10 → acceptor region [296..306), exceeds n_genome=300.
-        let bad = pj(0, 100, 295, 1, 0, 1);
-        let err = build_gsj(&[bad], &g, g.n_genome, 10).unwrap_err();
+        let bad = pj(0, 50, 400, 1, 0, 1);
+        let err = build_gsj(&[bad], &g, g.n_genome, 10, PastEnd::ReverseStrand).unwrap_err();
         assert!(format!("{err}").contains("overruns"));
     }
 
@@ -1168,6 +1235,19 @@ mod tests {
         assert_eq!(out[0], (996, 0, 4));
         // Acceptor: real_fwd = 2001, read_offset = 4, sub_len = 8.
         assert_eq!(out[1], (2001, 4, 8));
+    }
+
+    /// A junction closer to the genome start than the overhang: STAR's
+    /// `sjDstart = sjdbStart - sjdbOverhang` wraps (`Genome_genomeLoad.cpp:513`)
+    /// and `sjDstart + sj1` wraps back (`sjAlignSplit.cpp:9`).
+    #[test]
+    fn decode_gsj_hit_donor_flank_before_the_genome_start() {
+        // original_start 3, overhang 10: the donor flank is 7 spacers, then bases 0..3.
+        let junctions = vec![pj(0, 3, 200, 1, 0, 1)];
+        let n_genome_real = 5000;
+        let out = decode_gsj_hit(n_genome_real + 8, 5, n_genome_real, 10, &junctions);
+        // Slot 8 is genome base 1: 2 donor bases (1, 2), then 3 acceptor bases from 201.
+        assert_eq!(out, [(1, 0, 2), (201, 2, 3)]);
     }
 
     #[test]
