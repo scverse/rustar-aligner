@@ -421,8 +421,6 @@ fn align_read_inner(
 
     // Step 3: Stitch seeds within each cluster
     let mut scorer = AlignmentScorer::from_params(params);
-    // Only the merged mates run without the mapped filter.
-    scorer.keep_end_to_end_kills = !mapped_filter;
     scorer.n_mm_max = params.mismatch_nmax_total(read_seq.len());
     let mut transcripts = Vec::new();
     // STAR's `trAll`: every window's transcripts, before any cross-window
@@ -847,6 +845,15 @@ pub fn align_paired_read(
         let mut chim_window: Vec<crate::chimeric::WinTr> = Vec::new();
         let str_ = u8::from(stitch_is_reverse);
         for wt in &wts {
+            // A window transcript at score 0 or less (floored, after an end-to-end
+            // extension over adapter or into a chromosome edge) is never STAR's `trBest`,
+            // which starts at score 0 and needs more (`ReadAlign_stitchPieces.cpp:328`),
+            // nor reported; a read with nothing else is "other". It stays in `trAll`,
+            // which chimeric detection reads.
+            let scored = wt.window_score > 0;
+            if !scored && !chim_on {
+                continue;
+            }
             let split_result =
                 split_combined_wt(wt, len1, len2, stitch_is_reverse, scorer.align_intron_min);
             if let Some((m1_wt, m2_wt)) = split_result {
@@ -900,7 +907,7 @@ pub fn align_paired_read(
                 // the mates sum to STAR's nMM for the pair.
                 t2.n_mismatch -= m2_wt.n_mismatch;
 
-                any_transcript = true;
+                any_transcript |= scored;
                 if stitch_is_reverse {
                     t1.is_reverse = true;
                     t2.is_reverse = false;
@@ -925,11 +932,13 @@ pub fn align_paired_read(
                     (Some(f), Some(l)) => l.genome_end.saturating_sub(f.genome_start),
                     _ => combined_span,
                 };
-                note_best(
-                    wt.score + scorer.genomic_length_penalty(star_g_length),
-                    t1.n_mismatch + t2.n_mismatch,
-                    star_g_length,
-                );
+                if scored {
+                    note_best(
+                        wt.score + scorer.genomic_length_penalty(star_g_length),
+                        t1.n_mismatch + t2.n_mismatch,
+                        star_g_length,
+                    );
+                }
 
                 let pair = try_pair_transcripts(
                     &t1,
@@ -972,11 +981,11 @@ pub fn align_paired_read(
                         sf,
                         off,
                         str_,
-                        combined_wt_score,
+                        wt.window_score,
                         combined_len,
                     ));
                 }
-                if let Some(pair) = pair {
+                if let Some(pair) = pair.filter(|_| scored) {
                     alignments.push(PairedAlignmentResult::BothMapped(Box::new(pair)));
                 }
             } else {
@@ -1004,8 +1013,10 @@ pub fn align_paired_read(
                         false,
                     ) {
                         t.is_reverse = stitch_is_reverse;
-                        any_transcript = true;
-                        note_best(t.score, t.n_mismatch, t.genome_end - t.genome_start);
+                        any_transcript |= scored;
+                        if scored {
+                            note_best(t.score, t.n_mismatch, t.genome_end - t.genome_start);
+                        }
                         if chim_on {
                             chim_window.extend(crate::chimeric::WinTr::single(
                                 &t,
@@ -1020,10 +1031,12 @@ pub fn align_paired_read(
                                 combined_len,
                             ));
                         }
-                        alignments.push(PairedAlignmentResult::HalfMapped {
-                            mapped_transcript: t,
-                            mate1_is_mapped: true,
-                        });
+                        if scored {
+                            alignments.push(PairedAlignmentResult::HalfMapped {
+                                mapped_transcript: t,
+                                mate1_is_mapped: true,
+                            });
+                        }
                     }
                 } else if all_m2 {
                     let (read_slice, orig_rev) = if stitch_is_reverse {
@@ -1046,8 +1059,10 @@ pub fn align_paired_read(
                         false,
                     ) {
                         t.is_reverse = !stitch_is_reverse;
-                        any_transcript = true;
-                        note_best(t.score, t.n_mismatch, t.genome_end - t.genome_start);
+                        any_transcript |= scored;
+                        if scored {
+                            note_best(t.score, t.n_mismatch, t.genome_end - t.genome_start);
+                        }
                         if chim_on {
                             chim_window.extend(crate::chimeric::WinTr::single(
                                 &t,
@@ -1062,10 +1077,12 @@ pub fn align_paired_read(
                                 combined_len,
                             ));
                         }
-                        alignments.push(PairedAlignmentResult::HalfMapped {
-                            mapped_transcript: t,
-                            mate1_is_mapped: false,
-                        });
+                        if scored {
+                            alignments.push(PairedAlignmentResult::HalfMapped {
+                                mapped_transcript: t,
+                                mate1_is_mapped: false,
+                            });
+                        }
                     }
                 }
             }

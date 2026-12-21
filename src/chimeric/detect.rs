@@ -317,7 +317,12 @@ impl Windows {
                 w
             })
             .filter(|w| !w.is_empty())
-            .collect();
+            .collect::<Vec<_>>();
+        // No transcript above score 0 leaves `trBest` at `trInit`, and STAR then sets
+        // `nW=0` (`ReadAlign_stitchPieces.cpp:344`): chimeric detection sees no window.
+        if tr.iter().flatten().all(|t| t.max_score <= 0) {
+            return Self { tr: Vec::new() };
+        }
         Self { tr }
     }
 
@@ -1475,6 +1480,23 @@ mod tests {
         assert_eq!(win.tr.len(), 1);
         let capped = Windows::new(win.tr, 2);
         assert_eq!(capped.tr[0].len(), 2);
+    }
+
+    /// STAR keeps score-0 window transcripts in `trAll`, where chimeric detection
+    /// pairs them, unless none scores above 0: `trBest` then stays `trInit` and
+    /// `nW=0` (`ReadAlign_stitchPieces.cpp:328-344`).
+    #[test]
+    fn score_zero_transcripts_are_windows_only_beside_a_scoring_one() {
+        let zero = || wintr(vec![exon(100, 0, 35, 0)], vec![], 0);
+        let best = wintr(vec![exon(300, 40, 100, 0)], vec![], 90);
+        let win = Windows::new(vec![vec![zero()], vec![best]], 100);
+        assert_eq!(win.tr.len(), 2);
+        assert_eq!(win.best(), Some(1));
+        assert!(
+            Windows::new(vec![vec![zero()], vec![zero()]], 100)
+                .tr
+                .is_empty()
+        );
     }
 
     /// The trailing segment's first block ends before the leading segment's last
