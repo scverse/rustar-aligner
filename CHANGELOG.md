@@ -33,6 +33,11 @@ Sections commonly used: Features, Bug fixes, Other changes.
   STAR, not "too short" (DIVERGENCE.md §5). With `--chimSegmentMin` as well, this moved
   663 of the yeast 10k pairs. Chimeric detection still pairs such a transcript, as STAR's
   `trAll` holds it, unless no transcript of the read scores above 0.
+- An annotated junction shorter than `--alignIntronMin` counts as a junction in the
+  short-exon check, as in STAR (`stitchWindowAligns.cpp:98-102`). It was taken for a
+  deletion there, so the next junction was read with its annotation and a 2 bp exon between
+  them passed: yeast read ERR12389696.6581810 got two extra alignments
+  (`5M19N2M93651N143M`, `NH:i:4` instead of 2) and `SJ.out.tab` two extra junctions.
 - A pair with one aligned mate is no longer reported as one unique location. Single-mate
   alignments now compete with pairs for the score range, the primary and `NH`, and pass the
   same `mappedFilter` and `--outFilterMultimapNmax` checks: a mate in a 3-copy repeat gets
